@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false # Do not interrupt an active release.
+
+jobs:
+  release:
+    name: release
+    if: github.repository != 'narumiruna/typescript-template' # Can be removed in repositories created from this template.
+    permissions:
+      contents: write # Commit version changes, create tags, and publish GitHub releases.
+      pull-requests: write # Open and update version pull requests.
+      id-token: write # Authenticate to npm using trusted publishing.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+      - run: npm ci
+      - uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2
+        with:
+          github-token: ${{ secrets.PAT_TOKEN }}
+          publish-script: npm run release

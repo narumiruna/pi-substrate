@@ -1,0 +1,23 @@
+{
+  "name": "typescript-template-root",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "start": "npm start --workspace packages/template",
+    "check": "biome ci .",
+    "test": "npm test --workspaces",
+    "ci": "npm run check && npm test && npm run build",
+    "changeset": "changeset",
+    "release": "npm run build && changeset publish"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@changesets/changelog-github": "^2.0.1",
+    "@changesets/cli": "^3.2.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
