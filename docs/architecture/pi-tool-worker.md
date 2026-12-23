@@ -2,7 +2,7 @@
 
 **Status:** v1 design draft for two proposed packages. The examples describe interfaces, not installed APIs.
 
-[Product requirements](../prd/pi-tool-worker.md) · [ADR 0001: Expose worker tools through workermode](../decisions/0001-expose-worker-tools-through-workermode.md)
+[Product requirements](../prd/pi-tool-worker.md) · [JSONL protocol](../protocol/pi-tool-worker.md) · [ADR 0001: Remote Codemode](../decisions/0001-expose-worker-tools-through-workermode.md) · [ADR 0002: Worker lifecycle](../decisions/0002-confirm-cancellation-and-fail-fast.md)
 
 ## System context
 
@@ -45,18 +45,23 @@ type WithWorker = <T>(run: (client: ToolWorkerClient) => Promise<T>) => Promise<
 
 const workermode = createWorkermodeExtension({
   excludeTools: ["bash"],
+  progress: "status",
   withWorker: async (run) => {
     const client = await host.openClientFor(session)
     try {
       return await run(client)
     } finally {
-      await host.release(client)
+      if (client.state === "ready") {
+        await host.release(client)
+      } else {
+        await host.discard(client)
+      }
     }
   },
 })
 ```
 
-`host.openClientFor` and `host.release` illustrate application code. A host that already owns a connected client can pass `withWorker: (run) => run(client)`. The extension must not close a borrowed client.
+`host` illustrates application code. `release` ends this borrow, not the whole process. The host tracks other borrowers and must not reassign an active worker. `discard` removes a worker from service and arranges termination; it must tolerate several borrowers reporting the same failure. A host with a fixed client can pass `withWorker: (run) => run(client)`. The extension never closes a borrowed client.
 
 ### Worker and client
 
@@ -78,24 +83,42 @@ On the host, the client writes to the worker's stdin and reads its stdout. The c
 const client = createToolWorkerClient({
   stdin: child.stdin,
   stdout: child.stdout,
+  cancelTimeoutMs: 5_000,
 })
 
 const result = await client.execute("return ALL_TOOLS", {
   excludeTools: ["bash"],
+  progress: "status",
+  timeoutMs: 60_000,
   signal,
   onUpdate,
 })
 ```
+
+The example sets both limits explicitly. `timeoutMs` applies to a script. `cancelTimeoutMs` is a local client setting, not a script option. See [deadlines](../protocol/pi-tool-worker.md#deadlines) for proposed defaults.
+
+### Worker extension compatibility
+
+Load existing Pi extension factories in the worker. An extension that stays within the supported subset needs no source changes. The worker does not start an agent or send extension code over stdio.
+
+| Pi surface | Worker behavior |
+| --- | --- |
+| `pi.registerTool()` | Register the tool implementation and its schema in the worker registry. |
+| `pi.on("tool_call")` and `pi.on("tool_result")` | Run worker-side hooks around tool calls, including nested calls. Hooks can block or modify calls and results, not expand the allowed tool set. |
+| `ctx.cwd` and `ctx.signal` | Supply the worker's fixed working directory and the current execution's cancellation signal. |
+| `ctx.tools` and `ctx.executeTool()` | Expose only the current selection. Check the selection and validate arguments on every dispatch. Return Pi's call outcome, including `isError` for a denied call. |
+
+Unsupported APIs include `ctx.ui`, `ctx.sessionManager`, `ctx.model`, and `pi.registerCommand()`. Name the extension and API in the diagnostic. A registration failure stops startup. An unsupported call during execution fails that call, not the entire connection. Never silently replace a missing permission dialog or session with a stub.
 
 ## Key flows
 
 ### Run a script
 
 1. The model calls `workermode` with the body of an async JavaScript function. The extension calls `withWorker` only now.
-2. The extension passes its `tools` and `excludeTools` settings to the client. The client sends them with the script in one request. The model supplies only the script, not these settings.
+2. The extension passes the host-selected tool policy, progress mode, and optional deadline to the client. The client sends them with the script in one request. The model supplies only the script.
 3. The worker selects the allowed tools before creating the script environment. It supplies the same selection to discovery and execution.
 4. The script uses `ALL_TOOLS` to list tools, `await api("search")` to inspect a signature, or `tools.search(...)` to call a tool. A discovery-only script also needs a worker. A later script may run on another worker.
-5. The client forwards progress to `onUpdate` and returns the script outcome. The extension reports it to Pi. The host regains control when the callback settles, including on failure.
+5. The client forwards progress to `onUpdate` and returns the script outcome. The host releases or discards the client in `finally`. The extension reports the outcome to Pi.
 
 For example, in a test workspace with an existing `expected.txt`, this script waits for the write, runs two independent reads together, and returns only the comparison:
 
@@ -108,11 +131,20 @@ const [note, expected] = await Promise.all([
 return note === expected
 ```
 
-### Route updates and cancellation
+### Separate progress from model output
 
-The process reads one JSON object per line from stdin. It writes only JSONL protocol records to stdout and diagnostics to stderr. The host closes stdin to request shutdown.
+The worker filters events **before** writing JSONL. `off` sends no progress, `status` (default) sends tool starts and completion summaries, and `verbose` also forwards partial output that tools provide. Each script has its own request ID. Tool call IDs distinguish parallel and nested calls within a script.
 
-Each in-flight script has a distinct request ID. Updates can interleave. Aborting a caller's signal sends cancellation for that request only. The worker propagates cancellation to the sandbox and active tool calls. Cancellation does not undo completed writes. A broken stream must fail outstanding requests rather than leave callers waiting for a final record.
+Capture updates at tool dispatch, not by polling the sandbox. The extension uses progress for UI updates. It does not append nested tool results or progress to the final model content. Changing the progress mode does not change how the extension formats a script's final output.
+
+### Cancel and release
+
+1. The client sends `cancel` for one request. Its promise stays pending. If the worker already finished, its original result or error wins.
+2. If cancellation wins, the worker stops the script, signals active tools, and waits for cleanup. Only then does it send `cancelled`. The client rejects with `AbortError`. Completed writes remain in the workspace.
+3. A worker-enforced script timeout follows the same cleanup rule but reports a timeout error. The client independently monitors the deadline and how long cancellation takes.
+4. If the stream breaks, a protocol violation occurs, or the client deadline expires without a terminal record, it becomes `unhealthy` **before** rejecting all pending requests. The host discards the worker. No request is retried.
+
+`client.state` is `"ready" | "unhealthy" | "closed"`. A ready client accepts work even when the worker is busy. A closed client has been disposed. Neither `unhealthy` nor `closed` can transition back to `ready`. See the [client state machine](../protocol/pi-tool-worker.md#client-state) and [failure rationale](../decisions/0002-confirm-cancellation-and-fail-fast.md).
 
 ## Data ownership
 
@@ -122,10 +154,9 @@ Each in-flight script has a distinct request ID. Updates can interleave. Abortin
 
 **Trust boundary.** The host controls local tools independently. A tool list limits dispatch, not what a tool implementation can do. For example, an allowed `bash` can read files even if `read` is excluded. Neither a working directory nor a JavaScript sandbox confines native extension code. The operator controls mounts, OS permissions, credentials, and network access.
 
-## Open questions
+## Runtime constraint
 
-- **Extension compatibility:** Which parts of Pi's `ExtensionToolContext` can a worker supply without a session? Specify the supported registration and nested-call APIs before claiming compatibility with existing extensions that use UI or session state.
-- **Protocol:** Define the JSONL records for policy, progress, results, errors, and cancellation. Specify what happens when cancellation races with completion, and when a client is safe to reuse. Pi Codemode accepts a signal, but its script execution API does not itself provide the client's `onUpdate` stream.
+In Pi Codemode 1.11.0, a sandbox result or `close()` can arrive before the JavaScript worker thread exits. The Node adapter can observe the exit promise from `onWorkerStarted(exited)`. It must also track tool operations outside the VM. Do not acknowledge cleanup just because the sandbox promise settled. If cleanup cannot be confirmed, the host must not reuse that worker.
 
 ## Design references
 

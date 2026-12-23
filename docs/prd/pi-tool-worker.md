@@ -1,6 +1,6 @@
 # pi-tool-worker: Remote tools for Pi agents
 
-**Status:** v1 requirements draft. See the [architecture](../architecture/pi-tool-worker.md) and [decision on remote execution](../decisions/0001-expose-worker-tools-through-workermode.md).
+**Status:** v1 requirements draft. See the [architecture](../architecture/pi-tool-worker.md), [JSONL protocol](../protocol/pi-tool-worker.md), and [decision on remote execution](../decisions/0001-expose-worker-tools-through-workermode.md).
 
 ## Problem
 
@@ -13,6 +13,8 @@ The operator wants to maintain one worker image. A coding agent might use the wo
 - Give the model one entry point for remote work: `workermode`. Do not require a worker connection to start a session.
 - Let the host choose each agent's remote tools without changing the worker image.
 - Keep session files independent of the worker process. The host owns storage and worker allocation.
+- Let each agent choose how much progress the worker sends without adding progress events to the model's input.
+- Tell the host when it must discard a worker instead of returning it to service.
 
 V1 does not provide a worker pool, scheduling, container provisioning, or workspace mounts. It does not preserve shell state, running processes, or in-memory variables across workers. It does not expose a separate remote call for each tool.
 
@@ -22,11 +24,22 @@ V1 does not provide a worker pool, scheduling, container provisioning, or worksp
 | --- | --- | --- |
 | R1 | The Pi extension adds only `workermode` and leaves local tools unchanged. | Start with local `read` and `bash`. Verify that the model sees those two tools plus `workermode`. Run a local call and verify that the host has not supplied a worker. |
 | R2 | Acquire a worker on demand for one script, including a discovery-only script. | Run a script that calls two tools. Observe one `withWorker` invocation, one script request, and both calls on the same worker. Verify host cleanup on success, failure, and cancellation. |
-| R3 | The worker runs built-in tools, custom tools, and tools registered by supported worker extensions. | Install a test extension only on the worker. Discover its tool with `ALL_TOOLS`, inspect its signature with `api()`, and call it alongside a built-in and a custom tool. |
+| R3 | Run built-ins, custom tools, and unmodified Pi extensions that use the [supported API subset](../architecture/pi-tool-worker.md#worker-extension-compatibility). | Install a Pi extension only on the worker. Discover its tool with `ALL_TOOLS`, inspect it with `api()`, and call it alongside a built-in and a custom tool. Verify that its hooks run and nested calls use the mounted workspace. |
 | R4 | Enforce the agent's tool selection for each execution. | Run the selection cases below against the same worker configuration. Check that a denied tool is absent from discovery and cannot run by name or through a nested tool call. |
 | R5 | Scripts can sequence dependent calls and run independent calls concurrently. | Use `await` to write a file before reading it. Run two independent test tools with `Promise.all` and verify that both start before either finishes. |
 | R6 | Deliver progress, results, and cancellation to the correct caller. | Start two scripts on one client. Observe an update before completion. Abort one script and confirm that its running tool receives the cancellation signal. The other script must still return its own result. |
 | R7 | A session keeps its files when the host replaces the worker. | Write a marker in session A. Stop the worker, mount A's workspace for a replacement, and read the marker. Mount session B's separate workspace and verify that the marker is absent. |
+
+### Progress and lifecycle
+
+| ID | Requirement | Acceptance check |
+| --- | --- | --- |
+| R8 | Report unsupported Pi APIs explicitly. | In separate runs, register a command and access session history from a tool. Expect startup to fail in the first case and only the call to fail in the second. Each diagnostic must name the unsupported API. |
+| R9 | The worker filters progress per script. | Run a tool that emits partial output. Capture worker stdout before the client reads it. Verify the [progress matrix](../protocol/pi-tool-worker.md#progress) for all modes and the default. Compare final model content: no intermediate output appears unless the script emits it. |
+| R10 | Cancellation waits for cleanup. The worker decides the outcome. | Hold a tool's cleanup open after abort. Expect no `cancelled` or host release yet. Finish cleanup and expect one `AbortError`. Race a cancel against a completed write: an in-flight `result` must still resolve successfully. |
+| R11 | Both peers enforce deadlines. | Set a short execution limit. Verify that the worker stops the script independently and reports a timeout after cleanup. Withhold the terminal record in a second run and confirm that the client detects the missed deadline. |
+| R12 | Fail fast on an unresponsive or broken worker. Never retry automatically. | With two scripts pending, simulate a cancellation timeout, corrupt stdout, and a lost connection in separate runs. Expect `unhealthy`, both promises rejected, new work refused, no replay, and host disposal rather than reuse. |
+| R13 | Expose client state independently of active request count. | Confirm `ready` during concurrent work and after a script error, confirmed cancellation, or cleaned-up script timeout. Close a ready client and an unhealthy client separately. Both must remain `closed` and reject new work. |
 
 ### Selection cases for R4
 
@@ -45,8 +58,8 @@ Run two different selections concurrently. Neither selection may change the othe
 
 ## Success measures
 
-A host can demonstrate R1–R7 with one worker image, different agent configurations, and two independently mounted workspaces. The evidence is the model-visible tool list, a trace of worker acquisition and execution, and the workspace marker checks. No pool implementation is required.
+Demonstrate R1–R13 with one worker image, different agent configurations, and two independently mounted workspaces. Keep the model-visible tool list, JSONL traces, workspace marker checks, and the host's release or discard decisions. Use controlled streams for failures that are hard to reproduce on a live worker. No pool implementation is required.
 
-## Dependencies and open questions
+## Dependencies
 
-The host must provide the session-to-workspace mapping and a way to open a worker's streams. The [architecture](../architecture/pi-tool-worker.md#open-questions) identifies the remaining decisions about extension compatibility and the protocol.
+The host provides the session-to-workspace mapping, worker streams, and a way to discard a failed worker. A lost connection cannot establish whether a write took effect. See [ADR 0002](../decisions/0002-confirm-cancellation-and-fail-fast.md) for the recovery policy.
