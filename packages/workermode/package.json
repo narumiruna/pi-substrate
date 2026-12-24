@@ -2,7 +2,7 @@
   "name": "@narumitw/pi-workermode",
   "version": "0.0.0",
   "type": "module",
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/narumiruna/pi-substrate.git",
