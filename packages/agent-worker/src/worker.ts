@@ -18,6 +18,7 @@ export function createAgentWorker(options: AgentWorkerOptions | MultiSessionWork
     const seen = new Set<string>()
     let active: { id: string; controller: AbortController; done: Promise<void> } | undefined
     let draining = false
+    registry?.reportLoad()
     return {
       receive(raw) {
         const request = parseCommand(raw)

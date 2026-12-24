@@ -1,0 +1,117 @@
+# PostgreSQL + authenticated peers only. Do not share a SQLite volume.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pi-agent-host
+spec:
+  # Only HPA sets replicas. Do not apply this alongside single.yaml.
+  selector:
+    matchLabels:
+      app: pi-agent-host
+  template:
+    metadata:
+      labels:
+        app: pi-agent-host
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: host
+          image: pi-agent-host:test
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            # Faux uses the image's immutable /workspace, not a shared file system.
+            readOnlyRootFilesystem: true
+          env:
+            - name: MODE
+              value: cluster
+            - name: TOKEN
+              valueFrom:
+                secretKeyRef: { name: pi-agent-host, key: TOKEN }
+            - name: PEER_TOKEN
+              valueFrom:
+                secretKeyRef: { name: pi-agent-host, key: PEER_TOKEN }
+            - name: POSTGRES_URL
+              valueFrom:
+                secretKeyRef: { name: pi-agent-host, key: POSTGRES_URL }
+            - name: TLS_DIR
+              value: /tls
+            - name: POD_IP
+              valueFrom:
+                fieldRef: { fieldPath: status.podIP }
+          ports:
+            - name: https
+              containerPort: 8080
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          startupProbe:
+            httpGet: { path: /readyz, port: https, scheme: HTTPS }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /readyz, port: https, scheme: HTTPS }
+            periodSeconds: 1
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: { path: /livez, port: https, scheme: HTTPS }
+            periodSeconds: 10
+          volumeMounts:
+            - name: channel
+              mountPath: /channel
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+      volumes:
+        - name: channel
+          emptyDir: {}
+        - name: tls
+          secret:
+            secretName: pi-agent-host-tls
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pi-agent-host
+spec:
+  selector:
+    app: pi-agent-host
+  ports:
+    - name: https
+      port: 8080
+      targetPort: https
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: pi-agent-host
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: pi-agent-host
+  minReplicas: 1
+  maxReplicas: 4
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: pi_agent_host_active_turns
+        target:
+          # Example for maxConcurrent=20. Measure your workload before tuning.
+          type: AverageValue
+          averageValue: "15"

@@ -1,6 +1,7 @@
 FROM node:26-bookworm-slim
 WORKDIR /app
 COPY package.json package-lock.json ./
+COPY packages/agent-host/package.json packages/agent-host/
 COPY packages/agent-worker/package.json packages/agent-worker/
 COPY packages/template/package.json packages/template/
 COPY packages/tool-worker/package.json packages/tool-worker/

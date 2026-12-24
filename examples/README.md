@@ -14,9 +14,13 @@ node examples/tool-worker-read.mjs
 
 The worker reads [names.json](names.json). The [client](tool-worker-read.mjs) prints `Ada and Lin`.
 
+## HTTP Agent Host
+
+Use the [offline Host policy](agent-host.mjs) with the [Agent Host quick start](../packages/agent-host/README.md#quick-start). The Host starts a Worker child and listens on loopback. Use a private temporary directory for the channel, workspace and separate persistent store. Each authorized `demo-` session repeats its first message. Sending `slow` delays that turn by eight seconds. This fixture is not a production identity provider.
+
 ## Inspect the SQLite database
 
-Each example uses a temporary SQLite file by default. Pass a new file path to keep the records after the worker exits. For example, run the agent and inspect both replies with the SQLite CLI:
+The direct Worker examples use a temporary SQLite file by default. Pass a new file path to keep the records after the worker exits. For example, run the agent and inspect both replies with the SQLite CLI:
 
 ```sh
 node examples/agent-worker.mjs conversation.sqlite

@@ -1,6 +1,6 @@
 export { type AgentWorkerClient, createAgentWorkerClient, type PromptOptions } from "./client.ts"
 export type { AgentUpdate, PromptResult } from "./protocol.ts"
-export type { MultiSessionWorkerOptions } from "./registry.ts"
+export type { MultiSessionWorkerOptions, WorkerLoad } from "./registry.ts"
 export type { Persistence, SessionOptions } from "./resident.ts"
 export {
   createSqliteSessionStore,

@@ -1,0 +1,9 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.base.json
+!packages/*/package.json
+!packages/agent-*/tsconfig.json
+!packages/agent-*/src/**
+!packages/shared/*.mts
+!examples/agent-host.mjs

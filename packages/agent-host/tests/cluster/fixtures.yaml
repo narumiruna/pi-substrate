@@ -1,0 +1,202 @@
+# Disposable kind cluster only. run.mjs supplies the CA, credentials and
+# custom.metrics APIService. All test workloads use the default namespace.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: client
+      image: pi-agent-host:test
+      imagePullPolicy: Never
+      command: [node, -e, "setInterval(() => {}, 60000)"]
+      env:
+        - name: TOKEN
+          valueFrom:
+            secretKeyRef: { name: pi-agent-host, key: TOKEN }
+      volumeMounts:
+        - { name: ca, mountPath: /ca }
+        - { name: test, mountPath: /test }
+  volumes:
+    - name: ca
+      configMap: { name: pi-agent-host-ca }
+    - name: test
+      configMap: { name: test-client }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: postgres
+  labels: { app: postgres }
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: postgres
+      image: postgres:17-alpine
+      env:
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef: { name: postgres, key: password }
+      readinessProbe:
+        exec:
+          command: [pg_isready, -h, 127.0.0.1, -U, postgres]
+        periodSeconds: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: { app: postgres }
+  ports:
+    - port: 5432
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-adapter
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: read-pods
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: read-pods
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: read-pods }
+subjects:
+  - { kind: ServiceAccount, name: prometheus }
+  - { kind: ServiceAccount, name: prometheus-adapter }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus
+data:
+  prometheus.yml: |
+    scrape_configs:
+      - job_name: pi-agent-host
+        scrape_interval: 1s
+        scrape_timeout: 1s
+        scheme: https
+        tls_config:
+          ca_file: /ca/ca.crt
+          server_name: pi-agent-host
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [default]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_container_port_name]
+            regex: pi-agent-host;https
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prometheus
+  labels: { app: prometheus }
+spec:
+  serviceAccountName: prometheus
+  containers:
+    - name: prometheus
+      image: prom/prometheus:v3.5.0
+      args: [--config.file=/config/prometheus.yml, --storage.tsdb.path=/prometheus]
+      volumeMounts:
+        - { name: config, mountPath: /config }
+        - { name: ca, mountPath: /ca }
+      readinessProbe:
+        httpGet: { path: /-/ready, port: 9090 }
+        periodSeconds: 1
+  volumes:
+    - name: config
+      configMap: { name: prometheus }
+    - name: ca
+      configMap: { name: pi-agent-host-ca }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  selector: { app: prometheus }
+  ports:
+    - port: 9090
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-adapter-auth
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - { kind: ServiceAccount, name: prometheus-adapter, namespace: default }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: kube-system
+  name: prometheus-adapter-auth-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - { kind: ServiceAccount, name: prometheus-adapter, namespace: default }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prometheus-adapter
+  labels: { app: prometheus-adapter }
+spec:
+  serviceAccountName: prometheus-adapter
+  containers:
+    - name: adapter
+      image: registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0
+      args:
+        - --secure-port=6443
+        - --tls-cert-file=/tls/tls.crt
+        - --tls-private-key-file=/tls/tls.key
+        - --prometheus-url=http://prometheus:9090
+        - --metrics-relist-interval=2s
+        - --metrics-max-age=30s
+        - --config=/config/config.yaml
+      volumeMounts:
+        - { name: config, mountPath: /config }
+        - { name: tls, mountPath: /tls }
+      readinessProbe:
+        httpGet: { path: /healthz, port: 6443, scheme: HTTPS }
+        periodSeconds: 1
+  volumes:
+    - name: config
+      configMap: { name: pi-agent-host-adapter }
+    - name: tls
+      secret: { secretName: prometheus-adapter-tls }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-adapter
+spec:
+  selector: { app: prometheus-adapter }
+  ports:
+    - { port: 443, targetPort: 6443 }

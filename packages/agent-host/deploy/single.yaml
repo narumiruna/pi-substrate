@@ -1,0 +1,93 @@
+# Standalone offline example. The PVC holds one private SQLite store.
+# Do not attach an HPA, increase replicas, or mount this PVC on another host.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pi-agent-host-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pi-agent-host
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pi-agent-host
+  template:
+    metadata:
+      labels:
+        app: pi-agent-host
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: host
+          image: pi-agent-host:test
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            # Faux uses the image's immutable /workspace, not a shared file system.
+            readOnlyRootFilesystem: true
+          env:
+            - name: MODE
+              value: local
+            - name: TOKEN
+              valueFrom:
+                secretKeyRef: { name: pi-agent-host, key: TOKEN }
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          startupProbe:
+            httpGet: { path: /readyz, port: http, scheme: HTTP }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /readyz, port: http, scheme: HTTP }
+            periodSeconds: 1
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: { path: /livez, port: http, scheme: HTTP }
+            periodSeconds: 10
+          volumeMounts:
+            - name: channel
+              mountPath: /channel
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: channel
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: pi-agent-host-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pi-agent-host
+spec:
+  selector:
+    app: pi-agent-host
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
