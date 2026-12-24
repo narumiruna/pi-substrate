@@ -48,7 +48,9 @@ Run each worker in an isolated environment. Mount only its session's workspace. 
 
 `createToolWorkerClient({ stdin, stdout, cancelTimeoutMs })` takes a writable stream to the worker and a readable stream from it. Use one client per connection. It does not start or kill processes.
 
-`execute(code, options)` accepts an async function body. Use `ALL_TOOLS`, `await api("read")`, and `await tools.read({ path: "note" })` inside it. A tool returns text or its declared structured output. The client receives only explicit text, console and image output, followed by the return value. Each script has a fresh sandbox.
+`execute(code, options)` accepts an async function body. Use `ALL_TOOLS`, `await api("read")`, and `await tools.read({ path: "note" })` inside it. Each script has a fresh sandbox. The client receives only explicit text, console and image output, followed by the return value.
+
+A successful call returns text or its declared structured output. If a `tool_result` hook marks a successful call as failed, the call rejects with the tool's error text. Tool failures also reject unless the structured output reports the failure directly. Check `exit_code` for `bash` and `powershell`, and `isError` for MCP-style results. An uncaught rejection stops the script with `SCRIPT_ERROR`.
 
 - Omit `tools` to allow the full registry, or supply exact names. An empty array permits none. `excludeTools` always wins, including for nested calls.
 - `onUpdate` receives tool starts and ends by default (`progress: "status"`). Use `"verbose"` for partial content or `"off"` for no progress.

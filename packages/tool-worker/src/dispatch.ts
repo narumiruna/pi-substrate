@@ -9,6 +9,18 @@ import type { ExecuteToolOptions, ExtensionToolContext } from "@earendil-works/p
 import { type Call, type Execute, outputBlock, type Progress } from "./protocol.ts"
 import { type Registry, subset, type Tool } from "./registry.ts"
 
+// Pi scripts inspect nonzero shell exits and MCP error results as data.
+function reportsFailure(name: string, value: unknown) {
+  if (!value || typeof value !== "object") return false
+  if ("isError" in value && value.isError === true) return true
+  return (
+    (name === "bash" || name === "powershell") &&
+    "exit_code" in value &&
+    typeof value.exit_code === "number" &&
+    value.exit_code !== 0
+  )
+}
+
 export function createDispatch(
   registry: Registry,
   request: Execute,
@@ -159,8 +171,12 @@ export function createDispatch(
         args,
         AbortSignal.any([signal, lifetime.signal]),
       )
-      if (tool.outputSchema && result.structuredContent !== undefined)
-        return result.structuredContent
+      const output = tool.outputSchema ? result.structuredContent : undefined
+      if (
+        output !== undefined &&
+        (!isError || (result.isError && reportsFailure(tool.name, output)))
+      )
+        return output
       const text = result.content
         .filter((block) => block.type === "text")
         .map((block) => block.text)

@@ -58,6 +58,69 @@ it("returns only explicit text, images, console and return values in order", asy
   expect(first(await client.execute("return null"))).toBe("null")
 })
 
+it.each(["tool", "hook"])(
+  "rejects a structured result marked failed by the %s before a write",
+  async (source) => {
+    const write = vi.fn(async () => text("saved"))
+    const { client } = await connect({
+      customTools: [
+        {
+          ...tool("check", async () => ({
+            ...text("check failed"),
+            structuredContent: { n: 3 },
+            isError: source === "tool",
+          })),
+          outputSchema: Type.Object({ n: Type.Number() }),
+        },
+        tool("write", write),
+      ],
+      extensions: [
+        (pi) => {
+          pi.on("tool_result", (event) => {
+            if (source === "hook" && event.toolName === "check") return { isError: true }
+          })
+        },
+      ],
+    })
+    await expect(
+      client.execute("await tools.check({}); await tools.write({})"),
+    ).rejects.toMatchObject({
+      code: "SCRIPT_ERROR",
+      message: "check failed",
+    })
+    expect(write).not.toHaveBeenCalled()
+    expect(
+      first(
+        await client.execute(
+          "try { await tools.check({}) } catch (error) { return error.message }",
+        ),
+      ),
+    ).toBe("check failed")
+  },
+)
+
+it("keeps explicit shell and MCP failure results available to scripts", async () => {
+  const { client } = await connect({
+    tools: ["bash"],
+    customTools: [
+      {
+        ...tool("lookup", async () => ({
+          ...text("missing"),
+          isError: true,
+          structuredContent: { isError: true, content: text("missing").content },
+        })),
+        outputSchema: Type.Object({ isError: Type.Boolean(), content: Type.Array(Type.Unknown()) }),
+      },
+    ],
+  })
+  const output = await client.execute(`
+    const shell = await tools.bash({ command: "exit 7" })
+    const lookup = await tools.lookup({})
+    return [shell.exit_code, lookup.isError, lookup.content[0].text]
+  `)
+  expect(JSON.parse(first(output))).toEqual([7, true, "missing"])
+})
+
 it.each([undefined, "status", "off", "verbose"] as const)(
   "R9: filters %s before writing stdout",
   async (progress) => {
