@@ -1,22 +1,20 @@
 import { getEventListeners } from "node:events"
-import { PassThrough, Writable } from "node:stream"
-import { setImmediate } from "node:timers/promises"
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import type { Message } from "../../shared/database.mts"
+import { testDatabase } from "../../shared/tests/database.mts"
 import { createToolWorkerClient, type ExecuteOptions } from "../src/client.ts"
 import type { Command, Progress } from "../src/protocol.ts"
 import { commands, records } from "./exchanges.ts"
 
 function fixture(cancelTimeoutMs?: number) {
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
-  const sent: Command[] = []
-  stdin.on("data", (chunk) => sent.push(JSON.parse(chunk.toString())))
-  const client = createToolWorkerClient({ stdin, stdout, cancelTimeoutMs })
+  const { databasePath, db, commands: sent, peer } = testDatabase<Command>()
+  const worker = peer("tool", "worker")
+  const client = createToolWorkerClient({ databasePath, cancelTimeoutMs })
   onTestFinished(() => client.close())
-  function send(...batch: unknown[]) {
-    stdout.write(batch.map((record) => `${JSON.stringify(record)}\n`).join(""))
+  function send(...batch: (Message & Record<string, unknown>)[]) {
+    for (const record of batch) worker.send(record)
   }
-  return { stdin, stdout, sent, client, send }
+  return { sent, client, send, db, worker }
 }
 
 const start = { type: "tool_execution_start", id: "r1", toolCallId: "1", toolName: "read" } as const
@@ -46,7 +44,7 @@ describe("script routing", () => {
     const second = client.execute(scripts[1].code, { progress: "off", signal: controller.signal })
     const third = client.execute(scripts[2].code, { progress: "off" })
     controller.abort()
-    expect(sent).toEqual(commands)
+    expect(sent()).toEqual(commands)
     send(...records.slice(4))
     await expect(second).rejects.toMatchObject({ name: "AbortError" })
     await expect(third).rejects.toMatchObject({ code: "SCRIPT_ERROR", message: "bad input" })
@@ -80,7 +78,7 @@ describe("script routing", () => {
     const otherStart = { ...start, id: "r2" }
     const otherEnd = { ...end, id: "r2" }
     send(start, otherStart, child, end, partial)
-    expect(a).toEqual([start, child, end, partial])
+    await vi.waitFor(() => expect(a).toEqual([start, child, end, partial]))
     expect(b).toEqual([otherStart])
     controller.abort()
     controller.abort()
@@ -93,7 +91,7 @@ describe("script routing", () => {
     send({ type: "cancelled", id: "r1" })
     await expect(first).rejects.toMatchObject({ name: "AbortError" })
     expect(released).toHaveBeenCalledTimes(1)
-    expect(sent).toEqual([
+    expect(sent()).toEqual([
       {
         type: "execute",
         id: "r1",
@@ -124,10 +122,10 @@ describe("script routing", () => {
         code: "INVALID_REQUEST",
       })
     }
-    expect(sent).toEqual([])
+    expect(sent()).toEqual([])
     const valid = client.execute("", { tools: [], timeoutMs: 2_147_483_637 })
-    expect(sent[0]).toMatchObject({ tools: [], timeoutMs: 2_147_483_637 })
-    send({ ...result, id: sent[0].id })
+    expect(sent()[0]).toMatchObject({ tools: [], timeoutMs: 2_147_483_637 })
+    send({ ...result, id: sent()[0].id })
     await valid
     expect(client.state).toBe("ready")
   })
@@ -137,8 +135,7 @@ describe("script routing", () => {
     (cancelTimeoutMs) => {
       expect(() =>
         createToolWorkerClient({
-          stdin: new PassThrough(),
-          stdout: new PassThrough(),
+          databasePath: ":memory:",
           cancelTimeoutMs,
         }),
       ).toThrow(RangeError)
@@ -152,13 +149,13 @@ describe("cancellation and deadlines", () => {
     await expect(
       client.execute("skip", { signal: AbortSignal.abort("stop") }),
     ).rejects.toMatchObject({ name: "AbortError" })
-    expect(sent).toEqual([])
+    expect(sent()).toEqual([])
     const controller = new AbortController()
     const pending = client.execute("ok", { signal: controller.signal })
     send(result)
-    controller.abort()
     await expect(pending).resolves.toEqual(result.result)
-    expect(sent).toHaveLength(1)
+    controller.abort()
+    expect(sent()).toHaveLength(1)
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
   })
 
@@ -173,17 +170,20 @@ describe("cancellation and deadlines", () => {
       vi.advanceTimersByTime(9)
       if (outcome === "result") {
         send(result)
+        vi.advanceTimersByTime(1)
         await expect(pending).resolves.toEqual(result.result)
       } else {
         const error = { code: outcome, message: "failed" }
         send({ type: "error", id: "r1", error })
+        vi.advanceTimersByTime(1)
         await expect(pending).rejects.toMatchObject(error)
       }
-      expect(vi.getTimerCount()).toBe(0)
-      expect(sent).toHaveLength(2)
+      expect(vi.getTimerCount()).toBe(1) // Only the database poll remains.
+      expect(sent()).toHaveLength(2)
       expect(client.state).toBe("ready")
       const next = client.execute("again")
       send({ ...result, id: "r2" })
+      vi.advanceTimersByTime(10)
       await expect(next).resolves.toEqual(result.result)
     },
   )
@@ -194,7 +194,7 @@ describe("cancellation and deadlines", () => {
     { timeoutMs: 10, abortAt: 2, deadline: 5002 },
     { timeoutMs: 10, abortAt: 12, deadline: 5010 },
   ])("fails all pending at the earlier deadline: %o", async ({ timeoutMs, abortAt, deadline }) => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] })
     const { client, sent, send } = fixture()
     const controller = new AbortController()
     const update = vi.fn()
@@ -220,52 +220,24 @@ describe("cancellation and deadlines", () => {
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
     expect(vi.getTimerCount()).toBe(0)
     await expect(client.execute("again")).rejects.toThrow(/unhealthy/)
-    expect(sent).toHaveLength(abortAt === undefined ? 2 : 3)
+    expect(sent()).toHaveLength(abortAt === undefined ? 2 : 3)
     client.close()
     expect(client.state).toBe("closed")
     await expect(client.execute("again")).rejects.toThrow(/closed/)
   })
-
-  it.each(["response", "cancel"])(
-    "starts the %s timer while stdin is blocked and drops queued writes on failure",
-    async (timer) => {
-      vi.useFakeTimers()
-      const stdin = new Writable({ highWaterMark: 1, write() {} })
-      const writes = vi.spyOn(stdin, "write")
-      const client = createToolWorkerClient({
-        stdin,
-        stdout: new PassThrough(),
-        cancelTimeoutMs: 5,
-      })
-      const controller = new AbortController()
-      const pending = Promise.allSettled([
-        client.execute("held"),
-        client.execute("queued", { signal: controller.signal, timeoutMs: 10 }),
-      ])
-      if (timer === "cancel") controller.abort()
-      vi.advanceTimersByTime(timer === "cancel" ? 5 : 15)
-      expect(client.state).toBe("unhealthy")
-      expect((await pending).map((item) => item.status)).toEqual(["rejected", "rejected"])
-      expect(writes).toHaveBeenCalledTimes(1)
-      expect(stdin.listenerCount("drain")).toBe(0)
-      client.close()
-    },
-  )
 })
 
 describe("connection lifecycle", () => {
   it.each([
-    "json",
     "record",
     "unknown ID",
-    "EOF",
-    "stdout error",
-    "stdin error",
-    "stdout close",
-    "stdin close",
-    "stdin finish",
+    "conflicting payload ID",
+    "failed worker",
+    "missing table",
+    "stale heartbeat",
+    "sequence gap",
   ])("fails fast without replay on %s", async (fault) => {
-    const { client, sent, send, stdout, stdin } = fixture()
+    const { client, sent, send, worker, db } = fixture()
     const states: string[] = []
     const pending = Promise.allSettled(
       ["write", "read"].map((code) =>
@@ -273,40 +245,34 @@ describe("connection lifecycle", () => {
       ),
     )
     switch (fault) {
-      case "json":
-        stdout.write("garbage\n")
-        break
       case "record":
         send({ type: "result", id: "r1" })
         break
       case "unknown ID":
         send({ ...result, id: "r9" })
         break
-      case "EOF":
-        stdout.end()
+      case "conflicting payload ID":
+        send(result, { ...result, id: "r2" })
+        db.exec("UPDATE events SET payload = json_set(payload, '$.id', 'r2') WHERE seq = 1")
         break
-      case "stdout error":
-        stdout.destroy(new Error("pipe"))
+      case "failed worker":
+        worker.close("failed")
         break
-      case "stdin error":
-        stdin.destroy(new Error("pipe"))
+      case "missing table":
+        db.exec("DROP TABLE events")
         break
-      case "stdout close":
-        stdout.destroy()
+      case "stale heartbeat":
+        db.exec("UPDATE peers SET heartbeat = 0 WHERE role = 'worker'")
         break
-      case "stdin close":
-        stdin.destroy()
-        break
-      case "stdin finish":
-        stdin.end()
+      case "sequence gap":
+        send(start, end)
+        db.exec("DELETE FROM events WHERE seq = 1")
         break
     }
-    await setImmediate()
-    expect(client.state).toBe("unhealthy")
     expect((await pending).map((item) => item.status)).toEqual(["rejected", "rejected"])
     expect(states).toEqual(["unhealthy", "unhealthy"])
     await expect(client.execute("new")).rejects.toThrow(/unhealthy/)
-    expect(sent).toHaveLength(2)
+    expect(sent()).toHaveLength(2)
   })
 
   it("treats a duplicate terminal record as fatal without settling the original request twice", async () => {
@@ -339,52 +305,22 @@ describe("connection lifecycle", () => {
     }
   })
 
-  it("is unhealthy at construction if either stream is already unavailable", async () => {
-    for (const broken of ["stdin", "stdout"] as const) {
-      const streams = { stdin: new PassThrough(), stdout: new PassThrough() }
-      streams[broken].destroy()
-      const client = createToolWorkerClient(streams)
-      expect(client.state).toBe("unhealthy")
-      await expect(client.execute("new")).rejects.toThrow(/unhealthy/)
-      client.close()
-    }
+  it("fails every borrower if a command cannot be committed", async () => {
+    const { client, sent, db } = fixture()
+    const first = client.execute("held")
+    db.exec(
+      "CREATE TRIGGER reject_write BEFORE INSERT ON commands BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    const pending = await Promise.allSettled([first, client.execute("write")])
+    expect(pending.map((item) => item.status)).toEqual(["rejected", "rejected"])
+    expect(client.state).toBe("unhealthy")
+    expect(sent()).toHaveLength(1)
   })
 
-  it.each(["close", "protocol error"])(
-    "absorbs pipe errors during disposal after %s",
-    async (reason) => {
-      const { client, stdin, stdout } = fixture()
-      if (reason === "close") client.close()
-      else stdout.write("bad record\n")
-      const state = client.state
-      stdin.emit("error", new Error("late write error"))
-      stdout.emit("error", new Error("late read error"))
-      stdout.destroy(new Error("child lost"))
-      await setImmediate()
-      expect(client.state).toBe(state)
-      expect(stdin.listenerCount("error")).toBe(0)
-      expect(stdout.listenerCount("error")).toBe(0)
-    },
-  )
-
-  it("does not submit queued scripts when closed during backpressure", async () => {
-    const stdin = new Writable({ highWaterMark: 1, write() {} })
-    const writes = vi.spyOn(stdin, "write")
-    const client = createToolWorkerClient({ stdin, stdout: new PassThrough() })
-    const pending = Promise.allSettled([client.execute("held"), client.execute("queued")])
-    client.close()
-    expect((await pending).map((r) => r.status)).toEqual(["rejected", "rejected"])
-    expect(stdin.writableEnded).toBe(true)
-    expect(stdin.listenerCount("drain")).toBe(0)
-    expect(writes).toHaveBeenCalledTimes(1)
-    stdin.destroy()
-  })
-
-  it("closes once, ends stdin and rejects outstanding work without claiming cancellation", async () => {
+  it("rejects outstanding work and marks the database closed exactly once", async () => {
     vi.useFakeTimers()
-    const { client, sent, send, stdin, stdout } = fixture()
+    const { client, sent, send, db } = fixture()
     const controller = new AbortController()
-    const close = vi.spyOn(stdin, "end")
     const pending = client.execute("write", { signal: controller.signal, timeoutMs: 10 })
     client.close()
     client.close()
@@ -396,9 +332,8 @@ describe("connection lifecycle", () => {
     })
     expect(client.state).toBe("closed")
     await expect(client.execute("new")).rejects.toThrow(/closed/)
-    expect(close).toHaveBeenCalledTimes(1)
-    expect(stdout.listenerCount("data")).toBe(0)
-    expect(sent).toHaveLength(1)
+    expect(db.prepare("SELECT state FROM peers WHERE role = 'client'").get()?.state).toBe("closed")
+    expect(sent()).toHaveLength(1)
     expect(vi.getTimerCount()).toBe(0)
   })
 })

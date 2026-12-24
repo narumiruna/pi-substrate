@@ -11,7 +11,7 @@ export type Command = Execute | { type: "cancel"; id: string }
 export type Block =
   { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
 
-// Keep SDK metadata (such as text signatures and console flags) off the wire.
+// Keep SDK metadata (such as text signatures and console flags) out of event rows.
 export function outputBlock(block: Block): Block {
   return block.type === "text"
     ? { type: "text", text: block.text }

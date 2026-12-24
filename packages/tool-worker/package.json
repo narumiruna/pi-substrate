@@ -8,8 +8,8 @@
     "url": "git+https://github.com/narumiruna/pi-substrate.git",
     "directory": "packages/tool-worker"
   },
-  "exports": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "exports": "./dist/tool-worker/src/index.js",
+  "types": "./dist/tool-worker/src/index.d.ts",
   "files": [
     "dist"
   ],

@@ -1,8 +1,8 @@
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { PassThrough } from "node:stream"
 import { Type } from "typebox"
 import { expect, it, vi } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import { createToolWorker, type Progress, type ScriptOptions } from "../src/index.ts"
 import { fixture } from "./extension.ts"
 import { connect, first, text, tool } from "./harness.ts"
@@ -126,23 +126,18 @@ it("R3–R4: validates direct and nested arguments before invoking the override"
 })
 
 it("R8: rejects unsupported registration before accepting scripts", async () => {
-  const stderr = vi.spyOn(console, "error").mockImplementation(() => {})
-  try {
-    const worker = createToolWorker({
-      cwd: ".",
-      stdin: new PassThrough(),
-      stdout: new PassThrough(),
-      extensions: [
-        function badExtension(pi) {
-          pi.registerCommand("bad", { handler: async () => {} })
-        },
-      ],
-    })
-    await expect(worker.start()).rejects.toThrow(/badExtension.*pi.registerCommand/)
-    expect(stderr).toHaveBeenCalled()
-  } finally {
-    stderr.mockRestore()
-  }
+  const { databasePath, db } = testDatabase()
+  const worker = createToolWorker({
+    cwd: ".",
+    databasePath,
+    extensions: [
+      function badExtension(pi) {
+        pi.registerCommand("bad", { handler: async () => {} })
+      },
+    ],
+  })
+  await expect(worker.start()).rejects.toThrow(/badExtension.*pi.registerCommand/)
+  expect(db.prepare("SELECT state FROM peers WHERE role = 'worker'").get()?.state).toBe("failed")
 })
 
 it.each(["sessionManager", "ui", "model"] as const)(

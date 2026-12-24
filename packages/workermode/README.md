@@ -4,7 +4,7 @@ Add one remote `workermode` tool to Pi without replacing local tools. The host s
 
 ## Quick start
 
-Use Node.js 26 and Pi 1.11.0. Run `npm ci` and `npm run build` from the repository root. Save this factory in your host and pass a connected client for one session:
+Use Node.js 26 and Pi 1.11.0. Run `npm ci` and `npm run build` from the repository root. Create a Tool Worker and client with the same fresh SQLite `databasePath`. Save this factory in your host and pass that client for one session:
 
 ```js
 import { createWorkermodeExtension } from "@narumitw/pi-workermode"

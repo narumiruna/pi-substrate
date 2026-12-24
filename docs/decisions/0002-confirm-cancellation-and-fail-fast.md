@@ -21,7 +21,7 @@ Choose option 3. The worker determines the outcome of each script. The `cancel` 
 Keep request failures separate from worker failures:
 
 - A script error, a confirmed cancellation, or a timeout reported after cleanup affects only that request.
-- A missed client deadline, broken stream, or protocol violation makes the client `unhealthy`. Reject all pending requests immediately and refuse new work. Do not retry automatically.
+- A missed client deadline, database error, expired peer heartbeat, or protocol violation makes the client `unhealthy`. Reject all pending requests immediately and refuse new work. Do not retry automatically.
 - The host owns disposal. Only a `ready` client can accept more work. Readiness does not mean the worker is idle. Closing the client is final.
 
 ### Consequences
@@ -32,4 +32,4 @@ The worker must track active tools as well as the script VM. A sandbox promise s
 
 Hold a tool open during cancellation and verify that the host cannot release its borrow early. Deliver a successful result after a cancel was sent and verify that no second outcome appears. Then withhold a terminal record past the client deadline: every pending call must reject, every borrower must observe a non-ready client, and the trace must contain no replay.
 
-See the [JSONL protocol](../protocol/pi-tool-worker.md), [host integration](../architecture/pi-tool-worker.md#host-and-extension), and [acceptance checks R8–R13](../prd/pi-tool-worker.md#progress-and-lifecycle).
+See the [SQLite protocol](../protocol/pi-tool-worker.md), [host integration](../architecture/pi-tool-worker.md#host-and-extension), and [acceptance checks R8–R13](../prd/pi-tool-worker.md#progress-and-lifecycle).

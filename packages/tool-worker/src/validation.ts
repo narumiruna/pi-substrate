@@ -19,7 +19,7 @@ export function validTimeout(ms: unknown): ms is number {
 }
 
 function selection(value: unknown) {
-  // A custom serializer could omit a validated restriction from the wire.
+  // A custom serializer could omit a validated restriction from the saved command.
   if (!Array.isArray(value) || "toJSON" in value) return false
   for (const name of value) {
     if (typeof name !== "string") return false

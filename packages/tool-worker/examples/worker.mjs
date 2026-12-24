@@ -19,6 +19,7 @@ function searchExtension(pi) {
 }
 
 await createToolWorker({
+  databasePath: process.argv[2],
   cwd: "/workspace",
   tools: ["read", "write"],
   extensions: [searchExtension],
