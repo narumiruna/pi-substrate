@@ -1,6 +1,6 @@
 # Pi Substrate
 
-Run a full Pi conversation on an [Agent Worker](packages/agent-worker/README.md), or keep Pi on the host and send JavaScript to a [Tool Worker](packages/tool-worker/README.md) through `workermode`.
+Run one or more Pi conversations on an [Agent Worker](packages/agent-worker/README.md), or keep Pi on the host and send JavaScript to a [Tool Worker](packages/tool-worker/README.md) through `workermode`.
 
 ## Quick start
 
@@ -22,6 +22,8 @@ Both workers exchange requests, progress, results and cancellations through SQLi
 
 To run Pi on the worker, use [Agent Worker](packages/agent-worker/README.md). The host sends prompts and receives streamed text, tool status and the final answer. The worker owns the model connection and conversation history.
 
+For independent conversations on one connection, run `node examples/agent-worker-multi-session.mjs`. Named sessions run concurrently up to the worker limit. Requests for the same session run in order. A separate, optional SQLite store lets the worker unload and restore idle conversations.
+
 To connect tools to an existing Pi session on the host:
 
 1. Use [Tool Worker](packages/tool-worker/README.md) to register tools on the worker and give the worker and client the same SQLite `databasePath`.
@@ -32,7 +34,8 @@ Keep the database private. Run untrusted scripts in an isolated worker. A workin
 ## Documentation
 
 - [Runnable examples](examples/README.md) show how to call tools, limit which tools a script can use, and display progress.
-- [Architecture](docs/architecture/pi-tool-worker.md) explains how the host manages sessions, workers, and cancellation.
+- [Agent Worker architecture](docs/architecture/pi-agent-worker.md) covers concurrency, persistence, deployment constraints and local load measurements.
+- [Tool Worker architecture](docs/architecture/pi-tool-worker.md) explains how the host manages sessions, workers, and cancellation.
 - [Tool Worker SQLite protocol](docs/protocol/pi-tool-worker.md) describes requests, progress events, results, and errors.
 - [Verification](docs/prd/pi-tool-worker.md#verification) covers the tests, including the optional Docker check for worker replacement and workspace isolation.
 
