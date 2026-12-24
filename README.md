@@ -31,6 +31,7 @@ Run untrusted scripts in an isolated worker. A working directory and a list of a
 
 ## Documentation
 
+- [Runnable examples](examples/README.md) show how to call tools, limit which tools a script can use, and display progress.
 - [Architecture](docs/architecture/pi-tool-worker.md) explains how the host manages sessions, workers, and cancellation.
 - [JSONL protocol](docs/protocol/pi-tool-worker.md) describes requests, progress events, results, and errors.
 - [Verification](docs/prd/pi-tool-worker.md#verification) covers the tests, including the optional Docker check for worker replacement on Linux.
