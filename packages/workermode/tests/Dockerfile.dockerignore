@@ -1,0 +1,6 @@
+**
+!package.json
+!package-lock.json
+!packages/*/package.json
+!packages/tool-worker/dist/**
+!packages/tool-worker/examples/worker.mjs

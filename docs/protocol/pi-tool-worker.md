@@ -1,13 +1,13 @@
 # pi-tool-worker JSONL protocol
 
-**Status:** v1 design draft, not a released protocol. The [architecture](../architecture/pi-tool-worker.md) defines the package boundary. [ADR 0002](../decisions/0002-confirm-cancellation-and-fail-fast.md) records the cancellation and failure decisions. The exact payload fields, error codes, and timer defaults below are proposed wire details.
+**Status:** v1 wire contract. The [architecture](../architecture/pi-tool-worker.md) defines the package boundary. [ADR 0002](../decisions/0002-confirm-cancellation-and-fail-fast.md) records the cancellation and failure decisions. [Typed examples](../../packages/tool-worker/tests/exchanges.ts) cover both directions.
 
 One `execute` request runs **one JavaScript script**. A script can make many tool calls. The only other command is `cancel`. There is no separate tool invocation, tool listing, or worker allocation command.
 
 ## Transport and identifiers
 
 - The client writes commands to the worker's stdin and reads events and terminal records from stdout. Reserve stderr for diagnostics, including extension logs.
-- Encode one UTF-8 JSON object per line. End it with LF. Accept CRLF. Escape newlines inside strings. Buffer incomplete records across reads and handle several records in one read. Respect stream backpressure.
+- Encode one UTF-8 JSON object per line. End it with LF. Accept CRLF. Escape newlines inside strings. Buffer incomplete records across reads and handle several records in one read. Respect stream backpressure. Reject unknown fields. The client validates script options before dispatch; the worker validates the received command independently.
 - The client assigns a nonempty string `id` to each script. Do not reuse it on the same connection. Every record for the script carries that ID. A `cancel` reuses its target's ID, not a new command ID.
 - The worker assigns a nonempty `toolCallId` unique within that script. A call made through another tool also carries its immediate caller's `parentToolCallId`. A call made directly by the script has no parent tool ID.
 - Scripts and tool calls may overlap. Match records by ID, never by position. Reading stdin must continue while scripts run.
@@ -36,9 +36,7 @@ Start with the worker's registered tool names. If `tools` is present, intersect 
 ## Worker to client
 
 ```ts
-type Block =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string }
+type Block = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
 
 type Output = { content: Block[] }
 
@@ -49,11 +47,12 @@ type Call = {
   parentToolCallId?: string
 }
 
-type Progress = Call & (
-  | { type: "tool_execution_start" }
-  | { type: "tool_execution_update"; partialResult: Output }
-  | { type: "tool_execution_end"; status: "ok" | "error" | "cancelled"; durationMs: number }
-)
+type Progress = Call &
+  (
+    | { type: "tool_execution_start" }
+    | { type: "tool_execution_update"; partialResult: Output }
+    | { type: "tool_execution_end"; status: "ok" | "error" | "cancelled"; durationMs: number }
+  )
 
 type ErrorCode = "INVALID_REQUEST" | "SCRIPT_ERROR" | "TIMEOUT" | "EXECUTION_ERROR"
 
@@ -69,24 +68,24 @@ type WorkerRecord = Progress | Terminal
 
 The **worker** filters events before serialization. The client delivers each progress record to the matching `onUpdate`. The Pi extension can render these updates without adding them to the model's final content.
 
-| Record | `off` | `status` (default) | `verbose` |
-| --- | --- | --- | --- |
-| `tool_execution_start` | No | Yes | Yes |
-| `tool_execution_update` | No | No | Yes |
-| `tool_execution_end` | No | Yes | Yes |
-| One terminal record | Yes | Yes | Yes |
+| Record                  | `off` | `status` (default) | `verbose` |
+| ----------------------- | ----- | ------------------ | --------- |
+| `tool_execution_start`  | No    | Yes                | Yes       |
+| `tool_execution_update` | No    | No                 | Yes       |
+| `tool_execution_end`    | No    | Yes                | Yes       |
+| One terminal record     | Yes   | Yes                | Yes       |
 
-When enabled, each call starts once, emits zero or more updates, and ends once before the script's terminal record. A summary includes elapsed milliseconds, not arguments or the tool's result. An update carries the tool's partial content as reported; do not assume it is a text delta. A tool that does not report partial output produces no updates, even in `verbose` mode.
+When enabled, each call starts once, emits zero or more updates, and ends once before the script's terminal record. A summary includes elapsed milliseconds, not arguments or the tool's result. A nested call can finish after its parent. The client checks the progress mode, call IDs and start/end pairing. An update carries the tool's partial content as reported; do not assume it is a text delta. A tool that does not report partial output produces no updates, even in `verbose` mode.
 
 ### Terminal records
 
 For each `execute` with a valid, fresh ID on a healthy connection, send exactly one terminal record after cleanup. Send nothing further for that ID. A tool ending is **not** a script ending.
 
-| Record | Client behavior |
-| --- | --- |
-| `result` | Resolve with `result`. Include the script's explicit output in order, then its return value if defined. |
-| `error` | Reject with the reported code and message. Keep the client ready if cleanup succeeded. |
-| `cancelled` | Reject with `AbortError`. Other requests continue. |
+| Record      | Client behavior                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------- |
+| `result`    | Resolve with `result`. Include the script's explicit output in order, then its return value if defined. |
+| `error`     | Reject with the reported code and message. Keep the client ready if cleanup succeeded.                  |
+| `cancelled` | Reject with `AbortError`. Other requests continue.                                                      |
 
 Map script text and console output to text blocks, and images to blocks with base64 `data`. Append a returned string as text or serialize another JSON value as text. An empty script output with no return value has `content: []`. Do not append tool arguments, internal results, or progress automatically.
 
@@ -101,21 +100,21 @@ Use `INVALID_REQUEST` for a malformed `execute` payload with a valid, fresh ID. 
 
 If the worker determines it cannot confirm cleanup, it closes the channel instead of reporting a clean outcome. A broken connection or expired client watchdog takes the [failure path](#client-state). A disconnected caller may receive **no** terminal record.
 
-| Race | Observable outcome |
-| --- | --- |
-| The worker finishes a write, then receives `cancel` while the result is in transit. | One `result`. The client resolves and does not replay the write. |
-| The worker accepts cancellation before the script finishes. | One `cancelled` after cleanup. No subsequent `result` or `error`. |
-| The worker misses the client's cancellation deadline. | The client rejects all pending calls, ignores late records, and requires disposal. |
+| Race                                                                                | Observable outcome                                                                 |
+| ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| The worker finishes a write, then receives `cancel` while the result is in transit. | One `result`. The client resolves and does not replay the write.                   |
+| The worker accepts cancellation before the script finishes.                         | One `cancelled` after cleanup. No subsequent `result` or `error`.                  |
+| The worker misses the client's cancellation deadline.                               | The client rejects all pending calls, ignores late records, and requires disposal. |
 
 ### Deadlines
 
-Use positive integer milliseconds for supplied limits. Each peer measures elapsed time locally. Client timers start when the client queues the corresponding command, not when the stream drains. These proposed defaults do not require synchronized clocks.
+Use positive integer milliseconds for supplied limits. Each timer, including the sum for the response watchdog, must fit in a Node.js timer (at most 2,147,483,647 ms). Each peer measures elapsed time locally. Client timers start when the client queues the corresponding command, not when the stream drains. The peers do not need synchronized clocks.
 
-| Limit | Owner | Proposed behavior |
-| --- | --- | --- |
-| `timeoutMs` | Worker | From request acceptance, limit script execution including tool calls. On expiry, stop work and report `TIMEOUT` after cleanup. Omission means no execution deadline. |
-| `cancelTimeoutMs` | Client | From sending `cancel`, allow this long for **any** terminal response. Proposed default: 5,000 ms. |
-| Response watchdog | Client | For a timed request, allow `timeoutMs + cancelTimeoutMs` from dispatch for a terminal response, even if no cancel was sent. |
+| Limit             | Owner  | Behavior                                                                                                                                                             |
+| ----------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeoutMs`       | Worker | From request acceptance, limit script execution including tool calls. On expiry, stop work and report `TIMEOUT` after cleanup. Omission means no execution deadline. |
+| `cancelTimeoutMs` | Client | From sending `cancel`, allow this long for **any** terminal response. Default: 5,000 ms.                                                                             |
+| Response watchdog | Client | For a timed request, allow `timeoutMs + cancelTimeoutMs` from dispatch for a terminal response, even if no cancel was sent.                                          |
 
 Use the earlier active client deadline. Progress and repeated cancellation never extend it. Without `timeoutMs`, cancellation still has a deadline. Omit an unlimited timeout on the wire; never encode `Infinity` as JSON. The worker must explicitly disable the sandbox's own default deadline in this case.
 
@@ -132,9 +131,9 @@ stateDiagram-v2
 
 - **`ready`:** Accept scripts, including while others run. A script error, confirmed cancellation, or worker-reported timeout leaves the connection usable. The host tracks active borrows separately.
 - **`unhealthy`:** Set the state **before** rejecting every pending request. Refuse new requests, ignore late records, and never retry automatically. The host removes the worker from service and terminates it.
-- **`closed`:** The host calls `client.close()`. Stop accepting requests, end stdin to request shutdown, and release stream resources. On EOF, the worker stops accepting requests, stops active work, and exits after cleanup. Closing is idempotent. If forced while work is pending, reject the pending calls without claiming cancellation or reuse. The host owns process termination.
+- **`closed`:** The host calls `client.close()`. Stop accepting requests, end stdin to request shutdown, and release stream resources. On EOF, the worker stops accepting requests, stops active work, and exits after cleanup. Closing is idempotent. If forced while work is pending, discard unsent queued commands and reject pending calls without claiming cancellation or reuse. The host owns process termination.
 
-A stream error, unexpected EOF, or missed client deadline is fatal. So is a protocol violation such as malformed JSON, a missing ID, an unknown record type, a duplicate active request ID, or a response for a non-pending request. A worker that cannot correlate a command reports the problem on stderr and closes the channel. A late `cancel` for an inactive ID is harmless.
+A stream error, unexpected EOF, or missed client deadline is fatal. So is a protocol violation such as malformed JSON, a missing ID, an unknown record type, a reused execution ID, or a response for a non-pending request. A worker that cannot correlate a command reports the problem on stderr and closes the channel. A late `cancel` for an inactive ID is harmless.
 
 ## Example exchanges
 

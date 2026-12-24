@@ -1,6 +1,6 @@
 # pi-tool-worker architecture
 
-**Status:** v1 design draft for two proposed packages. The examples describe interfaces, not installed APIs.
+**Status:** v1 implementation. See the [worker and client](../../packages/tool-worker/README.md) and [Workermode](../../packages/workermode/README.md) for setup.
 
 [Product requirements](../prd/pi-tool-worker.md) · [JSONL protocol](../protocol/pi-tool-worker.md) · [ADR 0001: Remote Codemode](../decisions/0001-expose-worker-tools-through-workermode.md) · [ADR 0002: Worker lifecycle](../decisions/0002-confirm-cancellation-and-fail-fast.md)
 
@@ -12,12 +12,12 @@ The host chooses the workspace by session, not by worker identity. Starting a se
 
 ## Components and boundaries
 
-| Owner | Public entry point | Responsibility |
-| --- | --- | --- |
-| `packages/workermode` | `createWorkermodeExtension` | Register the Pi tool, apply the host's agent configuration to each request, and forward progress, cancellation, and results. |
-| `packages/tool-worker` | `createToolWorkerClient` | Send scripts over existing streams and match each update and outcome to its caller. |
-| `packages/tool-worker` | `createToolWorker` | Register tools, enforce each request's tool selection, and run JavaScript with Pi Codemode. |
-| Host application | `withWorker` callback | Select the session workspace, arrange the mount and process, supply a client, and release or retain it. |
+| Owner                  | Public entry point          | Responsibility                                                                                                               |
+| ---------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `packages/workermode`  | `createWorkermodeExtension` | Register the Pi tool, apply the host's agent configuration to each request, and forward progress, cancellation, and results. |
+| `packages/tool-worker` | `createToolWorkerClient`    | Send scripts over existing streams and match each update and outcome to its caller.                                          |
+| `packages/tool-worker` | `createToolWorker`          | Register tools, enforce each request's tool selection, and run JavaScript with Pi Codemode.                                  |
+| Host application       | `withWorker` callback       | Select the session workspace, arrange the mount and process, supply a client, and release or retain it.                      |
 
 `packages/workermode` depends on the public client contract of `packages/tool-worker`. The worker does not import Workermode or require a Pi agent session. Only the host needs to know how to start a process or obtain a client from a future pool.
 
@@ -65,7 +65,7 @@ const workermode = createWorkermodeExtension({
 
 ### Worker and client
 
-The host mounts the workspace before starting the worker. In `createToolWorker`, `tools` selects Pi built-ins. `customTools` accepts Pi `AgentTool` implementations, which can override built-ins by name. Worker extensions register additional tools in the worker process. The agent host does not need to install those extensions.
+The host mounts the workspace before starting the worker. In `createToolWorker`, `tools` selects Pi built-ins (none by default). `customTools` accepts Pi `AgentTool` implementations, which can override built-ins by name. Worker extensions register additional tools in the worker process, after custom tools. The last registration of a name wins. The host starts one worker per process. `start()` serves requests until EOF and waits for active work to stop. Global console logs use stderr when the worker owns process stdout. The agent host does not need to install those extensions.
 
 ```ts
 const worker = createToolWorker({
@@ -95,18 +95,18 @@ const result = await client.execute("return ALL_TOOLS", {
 })
 ```
 
-The example sets both limits explicitly. `timeoutMs` applies to a script. `cancelTimeoutMs` is a local client setting, not a script option. See [deadlines](../protocol/pi-tool-worker.md#deadlines) for proposed defaults.
+The example sets both limits explicitly. `timeoutMs` applies to a script. `cancelTimeoutMs` is a local client setting, not a script option. See [deadlines](../protocol/pi-tool-worker.md#deadlines) for the defaults.
 
 ### Worker extension compatibility
 
-Load existing Pi extension factories in the worker. An extension that stays within the supported subset needs no source changes. The worker does not start an agent or send extension code over stdio.
+Pass Pi extension factories in `extensions`. Registration ends when each factory returns. The worker rejects `hidden` and `model-only` registrations instead of exposing them to scripts. An extension that stays within the supported subset needs no source changes. The worker does not start an agent or send extension code over stdio.
 
-| Pi surface | Worker behavior |
-| --- | --- |
-| `pi.registerTool()` | Register the tool implementation and its schema in the worker registry. |
-| `pi.on("tool_call")` and `pi.on("tool_result")` | Run worker-side hooks around tool calls, including nested calls. Hooks can block or modify calls and results, not expand the allowed tool set. |
-| `ctx.cwd` and `ctx.signal` | Supply the worker's fixed working directory and the current execution's cancellation signal. |
-| `ctx.tools` and `ctx.executeTool()` | Expose only the current selection. Check the selection and validate arguments on every dispatch. Return Pi's call outcome, including `isError` for a denied call. |
+| Pi surface                                      | Worker behavior                                                                                                                                                   |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pi.registerTool()`                             | Register the tool implementation and its schema in the worker registry.                                                                                           |
+| `pi.on("tool_call")` and `pi.on("tool_result")` | Run worker-side hooks around tool calls, including nested calls. Hooks can block or modify calls and results, not expand the allowed tool set.                    |
+| `ctx.cwd` and `ctx.signal`                      | Supply the worker's fixed working directory and the current execution's cancellation signal.                                                                      |
+| `ctx.tools` and `ctx.executeTool()`             | Expose only the current selection. Check the selection and validate arguments on every dispatch. Return Pi's call outcome, including `isError` for a denied call. |
 
 Unsupported APIs include `ctx.ui`, `ctx.sessionManager`, `ctx.model`, and `pi.registerCommand()`. Name the extension and API in the diagnostic. A registration failure stops startup. An unsupported call during execution fails that call, not the entire connection. Never silently replace a missing permission dialog or session with a stub.
 
@@ -156,7 +156,7 @@ Capture updates at tool dispatch, not by polling the sandbox. The extension uses
 
 ## Runtime constraint
 
-In Pi Codemode 1.11.0, a sandbox result or `close()` can arrive before the JavaScript worker thread exits. The Node adapter can observe the exit promise from `onWorkerStarted(exited)`. It must also track tool operations outside the VM. Do not acknowledge cleanup just because the sandbox promise settled. If cleanup cannot be confirmed, the host must not reuse that worker.
+In Pi Codemode 1.11.0, a sandbox result or `close()` can arrive before the JavaScript worker thread exits. The Node adapter waits for `onWorkerStarted(exited)` and tracks tool operations outside the VM, including unawaited nested calls. Pi's `read`, `ls`, and `find` can reject on abort before their I/O finishes, so the worker lets these operations drain. Custom tools and extensions must not settle until cleanup finishes. If the client cannot confirm cleanup before its deadline, the host must terminate the worker.
 
 ## Design references
 

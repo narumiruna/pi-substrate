@@ -1,0 +1,30 @@
+{
+  "name": "@narumitw/pi-workermode",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/narumiruna/pi-substrate.git",
+    "directory": "packages/workermode"
+  },
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@narumitw/pi-tool-worker": "0.0.0",
+    "typebox": "1.3.27"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.11.0"
+  }
+}

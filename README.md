@@ -1,4 +1,11 @@
-# TypeScript Monorepo Template
+# Pi Substrate
+
+Run scripts on a remote worker without replacing a Pi agent's local tools.
+
+- [Tool Worker](packages/tool-worker/README.md) provides the QuickJS runtime and a client for existing streams.
+- [Workermode](packages/workermode/README.md) registers one Pi tool and borrows a session client for each script.
+
+Use Node.js 26. Run `npm ci` and `npm run ci` from the repository root. For the additional worker replacement check, use a Linux host with Docker and run `node packages/workermode/tests/deployment.mjs` after building. It builds a disposable image and uses temporary bind mounts. See [acceptance evidence](docs/prd/pi-tool-worker.md#verification).
 
 This repository uses npm workspaces. The private root manages shared tools and a single `package-lock.json`. Each package under `packages/*` has its own source, tests, and build output.
 

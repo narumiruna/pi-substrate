@@ -1,6 +1,6 @@
 # pi-tool-worker: Remote tools for Pi agents
 
-**Status:** v1 requirements draft. See the [architecture](../architecture/pi-tool-worker.md), [JSONL protocol](../protocol/pi-tool-worker.md), and [decision on remote execution](../decisions/0001-expose-worker-tools-through-workermode.md).
+**Status:** v1 requirements. See [verification](#verification). See the [architecture](../architecture/pi-tool-worker.md), [JSONL protocol](../protocol/pi-tool-worker.md), and [decision on remote execution](../decisions/0001-expose-worker-tools-through-workermode.md).
 
 ## Problem
 
@@ -20,39 +20,39 @@ V1 does not provide a worker pool, scheduling, container provisioning, or worksp
 
 ## Requirements
 
-| ID | Requirement | Acceptance check |
-| --- | --- | --- |
-| R1 | The Pi extension adds only `workermode` and leaves local tools unchanged. | Start with local `read` and `bash`. Verify that the model sees those two tools plus `workermode`. Run a local call and verify that the host has not supplied a worker. |
-| R2 | Acquire a worker on demand for one script, including a discovery-only script. | Run a script that calls two tools. Observe one `withWorker` invocation, one script request, and both calls on the same worker. Verify host cleanup on success, failure, and cancellation. |
-| R3 | Run built-ins, custom tools, and unmodified Pi extensions that use the [supported API subset](../architecture/pi-tool-worker.md#worker-extension-compatibility). | Install a Pi extension only on the worker. Discover its tool with `ALL_TOOLS`, inspect it with `api()`, and call it alongside a built-in and a custom tool. Verify that its hooks run and nested calls use the mounted workspace. |
-| R4 | Enforce the agent's tool selection for each execution. | Run the selection cases below against the same worker configuration. Check that a denied tool is absent from discovery and cannot run by name or through a nested tool call. |
-| R5 | Scripts can sequence dependent calls and run independent calls concurrently. | Use `await` to write a file before reading it. Run two independent test tools with `Promise.all` and verify that both start before either finishes. |
-| R6 | Deliver progress, results, and cancellation to the correct caller. | Start two scripts on one client. Observe an update before completion. Abort one script and confirm that its running tool receives the cancellation signal. The other script must still return its own result. |
-| R7 | A session keeps its files when the host replaces the worker. | Write a marker in session A. Stop the worker, mount A's workspace for a replacement, and read the marker. Mount session B's separate workspace and verify that the marker is absent. |
+| ID  | Requirement                                                                                                                                                      | Acceptance check                                                                                                                                                                                                                  |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1  | The Pi extension adds only `workermode` and leaves local tools unchanged.                                                                                        | Start with local `read` and `bash`. Verify that the model sees those two tools plus `workermode`. Run a local call and verify that the host has not supplied a worker.                                                            |
+| R2  | Acquire a worker on demand for one script, including a discovery-only script.                                                                                    | Run a script that calls two tools. Observe one `withWorker` invocation, one script request, and both calls on the same worker. Verify host cleanup on success, failure, and cancellation.                                         |
+| R3  | Run built-ins, custom tools, and unmodified Pi extensions that use the [supported API subset](../architecture/pi-tool-worker.md#worker-extension-compatibility). | Install a Pi extension only on the worker. Discover its tool with `ALL_TOOLS`, inspect it with `api()`, and call it alongside a built-in and a custom tool. Verify that its hooks run and nested calls use the mounted workspace. |
+| R4  | Enforce the agent's tool selection for each execution.                                                                                                           | Run the selection cases below against the same worker configuration. Check that a denied tool is absent from discovery and cannot run by name or through a nested tool call.                                                      |
+| R5  | Scripts can sequence dependent calls and run independent calls concurrently.                                                                                     | Use `await` to write a file before reading it. Run two independent test tools with `Promise.all` and verify that both start before either finishes.                                                                               |
+| R6  | Deliver progress, results, and cancellation to the correct caller.                                                                                               | Start two scripts on one client. Observe an update before completion. Abort one script and confirm that its running tool receives the cancellation signal. The other script must still return its own result.                     |
+| R7  | A session keeps its files when the host replaces the worker.                                                                                                     | Write a marker in session A. Stop the worker, mount A's workspace for a replacement, and read the marker. Mount session B's separate workspace and verify that the marker is absent.                                              |
 
 ### Progress and lifecycle
 
-| ID | Requirement | Acceptance check |
-| --- | --- | --- |
-| R8 | Report unsupported Pi APIs explicitly. | In separate runs, register a command and access session history from a tool. Expect startup to fail in the first case and only the call to fail in the second. Each diagnostic must name the unsupported API. |
-| R9 | The worker filters progress per script. | Run a tool that emits partial output. Capture worker stdout before the client reads it. Verify the [progress matrix](../protocol/pi-tool-worker.md#progress) for all modes and the default. Compare final model content: no intermediate output appears unless the script emits it. |
-| R10 | Cancellation waits for cleanup. The worker decides the outcome. | Hold a tool's cleanup open after abort. Expect no `cancelled` or host release yet. Finish cleanup and expect one `AbortError`. Race a cancel against a completed write: an in-flight `result` must still resolve successfully. |
-| R11 | Both peers enforce deadlines. | Set a short execution limit. Verify that the worker stops the script independently and reports a timeout after cleanup. Withhold the terminal record in a second run and confirm that the client detects the missed deadline. |
-| R12 | Fail fast on an unresponsive or broken worker. Never retry automatically. | With two scripts pending, simulate a cancellation timeout, corrupt stdout, and a lost connection in separate runs. Expect `unhealthy`, both promises rejected, new work refused, no replay, and host disposal rather than reuse. |
-| R13 | Expose client state independently of active request count. | Confirm `ready` during concurrent work and after a script error, confirmed cancellation, or cleaned-up script timeout. Close a ready client and an unhealthy client separately. Both must remain `closed` and reject new work. |
+| ID  | Requirement                                                               | Acceptance check                                                                                                                                                                                                                                                                    |
+| --- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R8  | Report unsupported Pi APIs explicitly.                                    | In separate runs, register a command and access session history from a tool. Expect startup to fail in the first case and only the call to fail in the second. Each diagnostic must name the unsupported API.                                                                       |
+| R9  | The worker filters progress per script.                                   | Run a tool that emits partial output. Capture worker stdout before the client reads it. Verify the [progress matrix](../protocol/pi-tool-worker.md#progress) for all modes and the default. Compare final model content: no intermediate output appears unless the script emits it. |
+| R10 | Cancellation waits for cleanup. The worker decides the outcome.           | Hold a tool's cleanup open after abort. Expect no `cancelled` or host release yet. Finish cleanup and expect one `AbortError`. Race a cancel against a completed write: an in-flight `result` must still resolve successfully.                                                      |
+| R11 | Both peers enforce deadlines.                                             | Set a short execution limit. Verify that the worker stops the script independently and reports a timeout after cleanup. Withhold the terminal record in a second run and confirm that the client detects the missed deadline.                                                       |
+| R12 | Fail fast on an unresponsive or broken worker. Never retry automatically. | With two scripts pending, simulate a cancellation timeout, corrupt stdout, and a lost connection in separate runs. Expect `unhealthy`, both promises rejected, new work refused, no replay, and host disposal rather than reuse.                                                    |
+| R13 | Expose client state independently of active request count.                | Confirm `ready` during concurrent work and after a script error, confirmed cancellation, or cleaned-up script timeout. Close a ready client and an unhealthy client separately. Both must remain `closed` and reject new work.                                                      |
 
 ### Selection cases for R4
 
 Assume the worker offers `read`, `bash`, and `search`. These settings belong to the **agent's** Workermode extension.
 
-| Agent configuration | Tools available inside the script |
-| --- | --- |
-| No selection | `read`, `bash`, `search` |
-| `tools: []` | None |
-| `tools: ["search"]` | `search` |
-| `tools: ["search", "unregistered"]` | `search` |
-| `excludeTools: ["bash"]` | `read`, `search` |
-| `tools: ["read", "bash"], excludeTools: ["bash"]` | `read` |
+| Agent configuration                               | Tools available inside the script |
+| ------------------------------------------------- | --------------------------------- |
+| No selection                                      | `read`, `bash`, `search`          |
+| `tools: []`                                       | None                              |
+| `tools: ["search"]`                               | `search`                          |
+| `tools: ["search", "unregistered"]`               | `search`                          |
+| `excludeTools: ["bash"]`                          | `read`, `search`                  |
+| `tools: ["read", "bash"], excludeTools: ["bash"]` | `read`                            |
 
 Run two different selections concurrently. Neither selection may change the other's results or the worker's registered tools. An agent without an allowlist gains newly available tools unless it excludes them.
 
@@ -63,3 +63,25 @@ Demonstrate R1–R13 with one worker image, different agent configurations, and 
 ## Dependencies
 
 The host provides the session-to-workspace mapping, worker streams, and a way to discard a failed worker. A lost connection cannot establish whether a write took effect. See [ADR 0002](../decisions/0002-confirm-cancellation-and-fail-fast.md) for the recovery policy.
+
+## Verification
+
+Run `npm test` from the repository root after `npm ci`. The tests load the workspace sources before the build.
+
+- **R1–R2:** [Pi session](../../packages/workermode/tests/extension.test.ts) and [borrowing](../../packages/workermode/tests/worker.test.ts). The recorded model tool names are `bash`, `read`, and `workermode`. Startup and local read use zero borrows. Discovery and a two-tool script use one each.
+- **R3–R4, R8:** [Pi reference fixture](../../packages/tool-worker/tests/sdk.test.ts) and [worker registry](../../packages/tool-worker/tests/registry.test.ts). Check overrides, nested hooks, all selection cases, concurrent policies and unsupported APIs.
+- **R5–R6, R9–R11:** [Execution](../../packages/tool-worker/tests/execution.test.ts) checks concurrent reads, worker stdout, in-flight writes, held cleanup, and worker timeouts. The Pi borrowing tests compare UI updates with the next model request.
+- **R6, R10–R13:** [Transport](../../packages/tool-worker/tests/transport.test.ts), [client](../../packages/tool-worker/tests/client.test.ts), [real pipes](../../packages/tool-worker/tests/pipes.test.ts) and [host ownership](../../packages/workermode/tests/ownership.test.ts) check framing, cancellation, watchdogs and disposal.
+- **R3–R4, R7:** After `npm run build`, run [the Docker fixture](../../packages/workermode/tests/deployment.mjs) with `node packages/workermode/tests/deployment.mjs` on Linux. It prints the image ID, runs three containers from that image and removes the test resources.
+
+Sanitized observations from separate runs:
+
+```text
+pipes: r1 SCRIPT_ERROR → r2 result "ok" → r3 hold start/update → EOF → r3 end/cancelled → exit 0
+stderr: extension loaded → hold cleaned up
+fault: r1 and r2 waiting → SIGKILL → unhealthy → both rejected, no replay
+host: two borrows → corrupt stdout → unhealthy/discard → closed → no second disposal
+mount A [read,write]: wrote session-A
+replacement A [read,search]: read session-A; nested search matched
+mount B [read,search]: ENOENT for /workspace/marker
+```
