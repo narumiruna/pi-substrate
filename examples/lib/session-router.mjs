@@ -1,5 +1,6 @@
 // One trusted Host owns all local clients. The store arbitrates between Hosts.
 export function createSessionRouter({ workers, store, authorize }) {
+  const admissions = new Map()
   const pool = workers.map((worker) => ({
     ...worker,
     accepting: true,
@@ -15,9 +16,18 @@ export function createSessionRouter({ workers, store, authorize }) {
   }
   return {
     async prompt(principal, sessionId, message, { operationId, signal, onUpdate } = {}) {
-      // Authenticate before calling the router. Keep admission synchronous so
-      // authorization cannot reorder prompts for the same conversation.
-      const tenantId = authorize(principal, sessionId)
+      const previous = admissions.get(sessionId)
+      let tenantId = authorize(principal, sessionId)
+      if (previous || typeof tenantId?.then === "function") {
+        // Checks can overlap. Even a failed check must wait its turn, or the
+        // next request could overtake an earlier one. Never wait for a reply.
+        const current = Promise.allSettled([tenantId, previous]).then(([result]) => result)
+        admissions.set(sessionId, current)
+        const result = await current
+        if (admissions.get(sessionId) === current) admissions.delete(sessionId)
+        if (result.status === "rejected") throw result.reason
+        tenantId = result.value
+      }
       if (typeof tenantId !== "string" || !tenantId) throw new Error("Session unavailable")
       // Pin the first request even before the worker acquires its lease.
       const local = pool.find((w) => w.bySession.has(sessionId))

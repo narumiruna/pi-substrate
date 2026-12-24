@@ -48,6 +48,37 @@ async function pair() {
   return { router, store, workers, cwd }
 }
 
+it("orders admission across async checks without blocking other sessions or waiting for replies", async () => {
+  const first = Promise.withResolvers()
+  const reply = Promise.withResolvers()
+  const sent = []
+  const client = {
+    state: "ready",
+    prompt(message) {
+      sent.push(message)
+      if (message === "A1") return reply.promise
+    },
+  }
+  const router = createSessionRouter({
+    workers: [{ owner: "worker", client, maxConcurrent: 2, maxQueued: 1 }],
+    store: { owner: () => undefined },
+    authorize: vi
+      .fn(() => "tenant")
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error("denied")),
+  })
+  const a1 = router.prompt("user", "a", "A1")
+  const denied = expect(router.prompt("user", "a", "denied")).rejects.toThrow("denied")
+  const a2 = router.prompt("user", "a", "A2")
+  await router.prompt("user", "b", "B1")
+  expect(sent).toEqual(["B1"])
+  first.resolve("tenant")
+  await Promise.all([denied, a2])
+  expect(sent).toEqual(["B1", "A1", "A2"])
+  reply.resolve()
+  await a1
+})
+
 it("routes by load, pins sessions and hands off a transcript without replaying the original tool", async () => {
   const { router, workers, store, cwd } = await pair()
   await writeFile(join(cwd, "marker"), "from the first workspace")
