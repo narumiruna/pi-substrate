@@ -2,11 +2,12 @@ import { Type } from "typebox"
 import { createToolWorker } from "../src/index.ts"
 
 await createToolWorker({
+  databasePath: process.argv[2],
   cwd: process.cwd(),
   tools: ["read"],
   extensions: [
     function diagnostics(pi) {
-      console.log("extension loaded")
+      console.error("extension loaded")
       pi.registerTool({
         name: "hold",
         label: "Hold",
@@ -17,7 +18,7 @@ await createToolWorker({
           signal?.addEventListener("abort", () => stopped.resolve(), { once: true })
           update?.({ content: [{ type: "text", text: "waiting" }], details: {} })
           await stopped.promise
-          console.log("hold cleaned up")
+          console.error("hold cleaned up")
           return { content: [], details: {} }
         },
       })

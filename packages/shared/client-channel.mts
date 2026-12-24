@@ -1,56 +1,59 @@
-import type { Readable, Writable } from "node:stream"
-import { createWriter, readLines } from "./transport.mts"
+import { type Kind, type Message, openDatabase, pollMs } from "./database.mts"
 
-// A pipe can still emit an error while the host is disposing of the process.
-// Do not keep the client or any requests alive to handle that event.
-function ignoreLateErrors(stream: Readable | Writable) {
-  if (stream.closed) return
-  const ignore = () => {}
-  stream.on("error", ignore)
-  stream.once("close", () => stream.off("error", ignore))
-}
-
-export function createClientChannel<Command>(
-  stdin: Writable,
-  stdout: Readable,
+export function createClientChannel<Command extends Message>(
+  databasePath: string,
+  kind: Kind,
   receive: (raw: unknown) => void,
   rejectPending: (error: Error) => void,
 ) {
+  const database = openDatabase(databasePath, kind, "client")
   let state: "ready" | "unhealthy" | "closed" = "ready"
-  let detach: (() => void) | undefined
-  let writer: ReturnType<typeof createWriter<Command>>
+  const timer = setInterval(poll, pollMs)
 
   function stop(error: Error) {
-    ignoreLateErrors(stdin)
-    ignoreLateErrors(stdout)
-    detach?.()
+    clearInterval(timer)
     rejectPending(error)
+    try {
+      database.close(state === "closed" ? "closed" : "failed")
+    } catch {
+      // If the database itself is unavailable the worker will miss our heartbeat.
+    }
   }
 
-  function fail(error: Error) {
+  function fail(error: unknown) {
     if (state !== "ready") return
     state = "unhealthy"
-    stop(error)
-    writer?.abort()
+    stop(error instanceof Error ? error : new Error(String(error)))
   }
 
-  writer = createWriter<Command>(stdin, fail)
-  detach = readLines(stdout, receive, () => fail(new Error("Unexpected EOF from worker")), fail)
-  if (state !== "ready") detach()
+  function poll(drain = false) {
+    if (state !== "ready") return
+    try {
+      const stopped = database.poll(receive, drain)
+      if (stopped) fail(new Error(`SQLite worker ${stopped}`))
+    } catch (error) {
+      fail(error)
+    }
+  }
 
   return {
     get state() {
       return state
     },
-    send: writer.send,
+    send(command: Command) {
+      if (state !== "ready") return
+      try {
+        database.send(command)
+      } catch (error) {
+        fail(error)
+      }
+    },
+    drain: () => poll(true),
     fail,
     close() {
       const wasReady = state === "ready"
       state = "closed"
-      if (wasReady) {
-        stop(new Error("Worker client closed"))
-        writer.end({ discardQueued: true })
-      }
+      if (wasReady) stop(new Error("Worker client closed"))
     },
   }
 }

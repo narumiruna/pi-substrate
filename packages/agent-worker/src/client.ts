@@ -1,5 +1,4 @@
 import { addAbortListener } from "node:events"
-import type { Readable, Writable } from "node:stream"
 import { createClientChannel } from "../../shared/client-channel.mts"
 import { type AgentUpdate, type Command, type PromptResult, parseWorkerRecord } from "./protocol.ts"
 
@@ -27,12 +26,10 @@ function aborted() {
 }
 
 export function createAgentWorkerClient({
-  stdin,
-  stdout,
+  databasePath,
   cancelTimeoutMs = 5_000,
 }: {
-  stdin: Writable
-  stdout: Readable
+  databasePath: string
   cancelTimeoutMs?: number
 }): AgentWorkerClient {
   if (
@@ -45,7 +42,7 @@ export function createAgentWorkerClient({
 
   let nextId = 1n
   let pending: Pending | undefined
-  const channel = createClientChannel<Command>(stdin, stdout, receive, (error) => {
+  const channel = createClientChannel<Command>(databasePath, "agent", receive, (error) => {
     pending?.cleanup()
     pending?.reject(error)
     pending = undefined
@@ -89,10 +86,11 @@ export function createAgentWorkerClient({
         const listener =
           signal &&
           addAbortListener(signal, () => {
-            timer = setTimeout(
-              () => channel.fail(new Error(`Worker cancellation deadline exceeded for ${id}`)),
-              cancelTimeoutMs,
-            )
+            timer = setTimeout(() => {
+              channel.drain()
+              if (pending?.id === id)
+                channel.fail(new Error(`Worker cancellation deadline exceeded for ${id}`))
+            }, cancelTimeoutMs)
             channel.send({ type: "cancel", id })
           })
         pending = {

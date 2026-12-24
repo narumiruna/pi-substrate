@@ -2,11 +2,11 @@
 
 **Status:** v1 implementation. See the [worker and client](../../packages/tool-worker/README.md) and [Workermode](../../packages/workermode/README.md) for setup.
 
-[Product requirements](../prd/pi-tool-worker.md) · [JSONL protocol](../protocol/pi-tool-worker.md) · [ADR 0001: Remote Codemode](../decisions/0001-expose-worker-tools-through-workermode.md) · [ADR 0002: Worker lifecycle](../decisions/0002-confirm-cancellation-and-fail-fast.md)
+[Product requirements](../prd/pi-tool-worker.md) · [SQLite protocol](../protocol/pi-tool-worker.md) · [ADR 0001: Remote Codemode](../decisions/0001-expose-worker-tools-through-workermode.md) · [ADR 0002: Worker lifecycle](../decisions/0002-confirm-cancellation-and-fail-fast.md)
 
 ## System context
 
-A Pi agent keeps its local tools and gains one remote tool, `workermode`. The model supplies JavaScript. The host provides a client connected to a worker process in a container or Kubernetes Pod. The worker runs the entire script against the mounted workspace. A script can discover and call several tools without a separate network round trip for each call.
+A Pi agent keeps its local tools and gains one remote tool, `workermode`. The model supplies JavaScript. The host provides a client that shares a local SQLite file with a worker process on the same machine. The worker runs the entire script against the mounted workspace. A script can discover and call several tools without a separate host request for each call.
 
 The host chooses the workspace by session, not by worker identity. Starting a session or calling a local tool does not require a worker.
 
@@ -15,7 +15,7 @@ The host chooses the workspace by session, not by worker identity. Starting a se
 | Owner                  | Public entry point          | Responsibility                                                                                                               |
 | ---------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `packages/workermode`  | `createWorkermodeExtension` | Register the Pi tool, apply the host's agent configuration to each request, and forward progress, cancellation, and results. |
-| `packages/tool-worker` | `createToolWorkerClient`    | Send scripts over existing streams and match each update and outcome to its caller.                                          |
+| `packages/tool-worker` | `createToolWorkerClient`    | Store scripts in SQLite and match each update and outcome to its caller.                                                     |
 | `packages/tool-worker` | `createToolWorker`          | Register tools, enforce each request's tool selection, and run JavaScript with Pi Codemode.                                  |
 | Host application       | `withWorker` callback       | Select the session workspace, arrange the mount and process, supply a client, and release or retain it.                      |
 
@@ -33,7 +33,8 @@ flowchart LR
         Sandbox --> Tools[Allowed worker tools]
         Tools --> Files[Mounted workspace]
     end
-    Client <-->|stdio JSONL| Runtime
+    Client <-->|commands and events| DB[(Shared SQLite file)]
+    DB <-->|commands and events| Runtime
 ```
 
 ### Host and extension
@@ -65,11 +66,12 @@ const workermode = createWorkermodeExtension({
 
 ### Worker and client
 
-The host mounts the workspace before starting the worker. In `createToolWorker`, `tools` selects Pi built-ins (none by default). `customTools` accepts Pi `AgentTool` implementations, which can override built-ins by name. Worker extensions register additional tools in the worker process, after custom tools. The last registration of a name wins. The host starts one worker per process. `start()` serves requests until EOF and waits for active work to stop. Global console logs use stderr when the worker owns process stdout. The agent host does not need to install those extensions.
+The host mounts the workspace before starting the worker. In `createToolWorker`, `tools` selects Pi built-ins (none by default). `customTools` accepts Pi `AgentTool` implementations, which can override built-ins by name. Worker extensions register additional tools in the worker process, after custom tools. The last registration of a name wins. The host starts one worker per process. `start()` reads commands until the client closes or fails. It then stops active work and waits for cleanup. Console output is not part of the protocol. The agent host does not need to install those extensions.
 
 ```ts
 const worker = createToolWorker({
   cwd: "/workspace",
+  databasePath: "/channel/worker.sqlite",
   tools: ["read", "write", "edit", "bash"],
   customTools: [projectInfoTool],
   extensions: [searchExtension],
@@ -77,12 +79,11 @@ const worker = createToolWorker({
 await worker.start()
 ```
 
-On the host, the client writes to the worker's stdin and reads its stdout. The client does not launch a container. Its execution input is a script, not a tool name and arguments.
+Give both endpoints the same fresh SQLite database. The host and worker can use different paths if they refer to the same file with reliable locking. The client does not launch a container. Its execution input is a script, not a tool name and arguments.
 
 ```ts
 const client = createToolWorkerClient({
-  stdin: child.stdin,
-  stdout: child.stdout,
+  databasePath: "/channel/worker.sqlite",
   cancelTimeoutMs: 5_000,
 })
 
@@ -99,7 +100,7 @@ The example sets both limits explicitly. `timeoutMs` applies to a script. `cance
 
 ### Worker extension compatibility
 
-Pass Pi extension factories in `extensions`. Registration ends when each factory returns. The worker rejects `hidden` and `model-only` registrations instead of exposing them to scripts. An extension that stays within the supported subset needs no source changes. The worker does not start an agent or send extension code over stdio.
+Pass Pi extension factories in `extensions`. Registration ends when each factory returns. The worker rejects `hidden` and `model-only` registrations instead of exposing them to scripts. An extension that stays within the supported subset needs no source changes. The worker does not start an agent or receive extension code from the client.
 
 | Pi surface                                      | Worker behavior                                                                                                                                                   |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -133,7 +134,7 @@ return note === expected
 
 ### Separate progress from model output
 
-The worker filters events **before** writing JSONL. `off` sends no progress, `status` (default) sends tool starts and completion summaries, and `verbose` also forwards partial output that tools provide. Each script has its own request ID. Tool call IDs distinguish parallel and nested calls within a script.
+The worker filters events **before** inserting rows in `events`. `off` sends no progress, `status` (default) sends tool starts and completion summaries, and `verbose` also forwards partial output that tools provide. Each script has its own request ID. Tool call IDs distinguish parallel and nested calls within a script.
 
 Capture updates at tool dispatch, not by polling the sandbox. The extension uses progress for UI updates. It does not append nested tool results or progress to the final model content. Changing the progress mode does not change how the extension formats a script's final output.
 
@@ -142,11 +143,13 @@ Capture updates at tool dispatch, not by polling the sandbox. The extension uses
 1. The client sends `cancel` for one request. Its promise stays pending. If the worker already finished, its original result or error wins.
 2. If cancellation wins, the worker stops the script, signals active tools, and waits for cleanup. Only then does it send `cancelled`. The client rejects with `AbortError`. Completed writes remain in the workspace.
 3. A worker-enforced script timeout follows the same cleanup rule but reports a timeout error. The client independently monitors the deadline and how long cancellation takes.
-4. If the stream breaks, a protocol violation occurs, or the client deadline expires without a terminal record, it becomes `unhealthy` **before** rejecting all pending requests. The host discards the worker. No request is retried.
+4. If the database fails, the worker misses a heartbeat deadline, a protocol violation occurs or a response deadline expires, the client becomes `unhealthy` **before** rejecting all pending requests. The host discards the worker. No request is retried.
 
 `client.state` is `"ready" | "unhealthy" | "closed"`. A ready client accepts work even when the worker is busy. A closed client has been disposed. Neither `unhealthy` nor `closed` can transition back to `ready`. See the [client state machine](../protocol/pi-tool-worker.md#client-state) and [failure rationale](../decisions/0002-confirm-cancellation-and-fail-fast.md).
 
 ## Data ownership
+
+**Database.** The host provides one private directory per connection. Mount that directory separately from the workspace. Keep both peers on the same operating system and filesystem. A replacement gets a new database, even when it reuses the workspace. Protect or delete retained scripts, prompts and results after shutdown.
 
 **Workspace.** The host owns the files and the session-to-workspace mapping. The worker sees a fixed `cwd`. Reusing a workspace means mounting the same files, not restoring a shell or keeping a process alive. Different sessions use different workspaces, even when their workers use the same image.
 

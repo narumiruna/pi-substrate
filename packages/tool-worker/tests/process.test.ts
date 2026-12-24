@@ -1,37 +1,37 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 import { expect, it, onTestFinished } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import { createToolWorkerClient, type Progress } from "../src/index.ts"
-import type { WorkerRecord } from "../src/protocol.ts"
 
 function worker() {
-  const child = spawn(process.execPath, [
-    fileURLToPath(new URL("./pipe-worker.ts", import.meta.url)),
-  ])
+  const database = testDatabase()
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(new URL("./process-worker.ts", import.meta.url)), database.databasePath],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  )
   let diagnostics = ""
   child.stderr.on("data", (chunk) => {
     diagnostics += chunk
   })
-  const stdout: string[] = []
-  createInterface({ input: child.stdout }).on("line", (line) => stdout.push(line))
   const exited = once(child, "close")
   onTestFinished(async () => {
     if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL")
     await exited
   })
-  return {
-    child,
-    exited,
-    diagnostics: () => diagnostics,
-    records: () => stdout.map((line) => JSON.parse(line) as WorkerRecord),
+  function connect() {
+    const client = createToolWorkerClient({ databasePath: database.databasePath })
+    onTestFinished(() => client.close())
+    return client
   }
+  return { ...database, child, exited, diagnostics: () => diagnostics, connect }
 }
 
-it("uses only JSONL on stdout, recovers from script failure and drains work on EOF", async () => {
-  const { child, exited, diagnostics, records } = worker()
-  const client = createToolWorkerClient(child)
+it("uses only SQLite for IPC, recovers from script failure and drains work on close", async () => {
+  const { connect, exited, diagnostics, records } = worker()
+  const client = connect()
   await expect(client.execute("throw new Error('bad input')")).rejects.toMatchObject({
     code: "SCRIPT_ERROR",
     message: "bad input",
@@ -61,9 +61,11 @@ it("uses only JSONL on stdout, recovers from script failure and drains work on E
   ])
 })
 
-it("R12: fails both borrowers on process loss and does not replay", async () => {
-  const { child, exited, records } = worker()
-  const client = createToolWorkerClient(child)
+it("R12: detects worker process loss without replaying either borrow", {
+  timeout: 12_000,
+}, async () => {
+  const { child, exited, records, connect } = worker()
+  const client = connect()
   const both = Promise.withResolvers<void>()
   const waiting = new Set<string>()
   function onUpdate(event: Progress) {
@@ -87,11 +89,16 @@ it("R12: fails both borrowers on process loss and does not replay", async () => 
   client.close()
 })
 
-it.each(["malformed", "duplicate"])("closes the channel on %s input", async (fault) => {
-  const { child, exited, records, diagnostics } = worker()
-  const run = '{"id":"x","type":"execute","code":"while(true){}"}\n'
-  child.stdin.write(fault === "malformed" ? "invalid\n" : run + run)
+it.each(["malformed", "duplicate"])("closes the database on %s input", async (fault) => {
+  const { peer, exited, records, db } = worker()
+  const client = peer("tool", "client")
+  const run = { id: "x", type: "execute", code: "while(true){}" }
+  if (fault === "malformed") client.send({ type: "unknown", id: "x" })
+  else {
+    client.send(run)
+    client.send(run)
+  }
   expect((await exited)[0]).not.toBe(0)
   expect(records()).toEqual([])
-  expect(diagnostics()).toContain("Tool worker:")
+  expect(db.prepare("SELECT state FROM peers WHERE role = 'worker'").get()?.state).toBe("failed")
 })

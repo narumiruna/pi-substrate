@@ -1,13 +1,11 @@
-import type { Readable, Writable } from "node:stream"
 import type { AgentSession, CreateAgentSessionOptions } from "@earendil-works/pi-coding-agent"
-import { createStreamWorker } from "../../shared/stream-worker.mts"
+import { createSqliteWorker } from "../../shared/sqlite-worker.mts"
 import { failure, parseCommand, type Terminal, type WorkerRecord } from "./protocol.ts"
 import { openSession } from "./session.ts"
 
 export interface AgentWorkerOptions extends CreateAgentSessionOptions {
   cwd: string
-  stdin?: Readable
-  stdout?: Writable
+  databasePath: string
 }
 
 async function runPrompt(
@@ -75,8 +73,8 @@ async function runPrompt(
   }
 }
 
-export function createAgentWorker({ stdin, stdout, ...options }: AgentWorkerOptions) {
-  return createStreamWorker<WorkerRecord>("Agent worker", { stdin, stdout }, async (send, fail) => {
+export function createAgentWorker({ databasePath, ...options }: AgentWorkerOptions) {
+  return createSqliteWorker<WorkerRecord>(databasePath, "agent", async (send, fail) => {
     const { session, dispose } = await openSession(options)
     const seen = new Set<string>()
     let active: { id: string; controller: AbortController; done: Promise<void> } | undefined

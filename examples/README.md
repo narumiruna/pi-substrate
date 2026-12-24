@@ -14,6 +14,17 @@ node examples/tool-worker-read.mjs
 
 The worker reads [names.json](names.json). The [client](tool-worker-read.mjs) prints `Ada and Lin`.
 
+## Inspect the SQLite database
+
+Each example uses a temporary SQLite file by default. Pass a new file path to keep the records after the worker exits. For example, run the agent and inspect both replies with the SQLite CLI:
+
+```sh
+node examples/agent-worker.mjs conversation.sqlite
+sqlite3 -readonly conversation.sqlite "SELECT request_id, json_extract(payload, '$.result.text') FROM events WHERE type = 'result' ORDER BY seq;"
+```
+
+Expect `r1|Ada and Lin` and `r2|Lin`. The `commands` table contains both prompts. Use a different file for each run. The worker does not resume a previous database or replay its commands. Protect retained files: they can contain prompts, scripts and file contents.
+
 ## Interactive Agent Worker
 
 After the build, run [agent-worker-chat.mjs](agent-worker-chat.mjs) with Pi credentials configured on this machine:
@@ -53,7 +64,7 @@ node examples/workermode-progress.mjs
 ## How the Tool Worker examples work
 
 - The [worker](lib/worker.mjs) registers the built-in `read` tool and a custom `greet` tool.
-- The [host](lib/with-worker.mjs) starts the worker, connects a client to its streams, and closes the client after the callback.
+- The [host](lib/with-worker.mjs) uses [withLocalWorker](lib/with-local-worker.mjs) to give the worker and client the same database path. It closes the client and waits for the child process before deleting a temporary database.
 - The [Pi loader](lib/load-workermode.mjs) loads the Workermode extension so the examples can call the registered tool without starting an agent session.
 
 Use only trusted scripts. The worker runs with your filesystem permissions.

@@ -13,6 +13,7 @@ const greet = {
 }
 
 await createToolWorker({
+  databasePath: process.argv[2],
   cwd: join(import.meta.dirname, ".."),
   tools: ["read"],
   customTools: [greet],

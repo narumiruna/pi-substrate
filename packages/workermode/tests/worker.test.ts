@@ -1,8 +1,8 @@
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { PassThrough } from "node:stream"
 import { Type } from "typebox"
 import { expect, it, onTestFinished, vi } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import {
   createToolWorker,
   createToolWorkerClient,
@@ -13,12 +13,10 @@ import { tempDirectory, testSession } from "./session.ts"
 
 async function connectedWorker() {
   const cwd = await tempDirectory()
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
+  const { databasePath } = testDatabase()
   const worker = createToolWorker({
     cwd,
-    stdin,
-    stdout,
+    databasePath,
     tools: ["read", "ls", "write"],
     customTools: [
       {
@@ -34,7 +32,7 @@ async function connectedWorker() {
     ],
   })
   const stopped = worker.start()
-  const client = createToolWorkerClient({ stdin, stdout })
+  const client = createToolWorkerClient({ databasePath })
   onTestFinished(async () => {
     client.close()
     await stopped

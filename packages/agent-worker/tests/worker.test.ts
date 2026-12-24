@@ -1,7 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { PassThrough } from "node:stream"
 import { setImmediate } from "node:timers/promises"
 import {
   fauxAssistantMessage,
@@ -15,6 +14,7 @@ import {
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent"
 import { Type } from "typebox"
 import { expect, it, onTestFinished, vi } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import {
   type AgentUpdate,
   type AgentWorkerOptions,
@@ -25,10 +25,7 @@ import type { WorkerRecord } from "../src/protocol.ts"
 
 async function serve(options: Partial<AgentWorkerOptions> = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "agent-worker-"))
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
-  const records: WorkerRecord[] = []
-  stdout.on("data", (line) => records.push(JSON.parse(line)))
+  const { databasePath, records, peer } = testDatabase<unknown, WorkerRecord>()
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsPath: null,
@@ -38,8 +35,7 @@ async function serve(options: Partial<AgentWorkerOptions> = {}) {
   modelRuntime.registerNativeProvider(faux.provider)
   const worker = createAgentWorker({
     cwd,
-    stdin,
-    stdout,
+    databasePath,
     modelRuntime,
     settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
     model: faux.getModel(),
@@ -47,17 +43,16 @@ async function serve(options: Partial<AgentWorkerOptions> = {}) {
   })
   const stopped = worker.start()
   onTestFinished(async () => {
-    stdin.end()
     await stopped
     await modelRuntime.dispose()
     await rm(cwd, { recursive: true, force: true })
   })
   function connect() {
-    const client = createAgentWorkerClient({ stdin, stdout })
+    const client = createAgentWorkerClient({ databasePath })
     onTestFinished(() => client.close())
     return client
   }
-  return { cwd, stdin, records, faux, connect, stopped, worker }
+  return { cwd, peer, records, faux, connect, stopped, worker }
 }
 
 it("runs a real Pi tool, streams only public updates and keeps history across prompts", async () => {
@@ -98,7 +93,7 @@ it("runs a real Pi tool, streams only public updates and keeps history across pr
     { type: "tool_execution_end", id: "r1", toolName: "read", toolCallId: "t1", isError: false },
   ])
   expect(updates.map((e) => (e.type === "text_delta" ? e.delta : "")).join("")).toBe("Found it. 🐈")
-  expect(JSON.stringify(records)).not.toMatch(/private|marker.txt|file contents/)
+  expect(JSON.stringify(records())).not.toMatch(/private|marker.txt|file contents/)
   expect(await client.prompt("Did you find it?")).toEqual({ text: "Yes", stopReason: "length" })
   expect(requests[2].messages).toContainEqual(
     expect.objectContaining({
@@ -106,7 +101,7 @@ it("runs a real Pi tool, streams only public updates and keeps history across pr
       content: [expect.objectContaining({ text: "Found it. 🐈" })],
     }),
   )
-  expect(records.at(-1)).toMatchObject({ type: "result", id: "r2" })
+  expect(records().at(-1)).toMatchObject({ type: "result", id: "r2" })
 })
 
 it("applies Pi tool modifiers to an empty set, not the default coding tools", async () => {
@@ -144,7 +139,7 @@ it("starts without tools and never returns a previous reply for a failed run", a
   expect((await client.prompt("third")).text).toBe("recovered")
 })
 
-it.each(["signal", "EOF"])("waits for tool cleanup on %s", async (mode) => {
+it.each(["signal", "client close"])("waits for tool cleanup on %s", async (mode) => {
   const started = Promise.withResolvers<void>()
   const aborted = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
@@ -179,7 +174,7 @@ it.each(["signal", "EOF"])("waits for tool cleanup on %s", async (mode) => {
     else client.close()
     await aborted.promise
     await setImmediate()
-    expect(records.map((r) => r.type)).toEqual(["tool_execution_start"])
+    expect(records().map((r) => r.type)).toEqual(["tool_execution_start"])
   } finally {
     release.resolve()
   }
@@ -190,15 +185,16 @@ it.each(["signal", "EOF"])("waits for tool cleanup on %s", async (mode) => {
     expect(await result).toMatchObject({ message: "Worker client closed" })
     await stopped
   }
-  expect(records.filter((r) => r.id === "r1").map((r) => r.type)).toEqual([
-    "tool_execution_start",
-    "tool_execution_end",
-    "cancelled",
-  ])
+  expect(
+    records()
+      .filter((r) => r.id === "r1")
+      .map((r) => r.type),
+  ).toEqual(["tool_execution_start", "tool_execution_end", "cancelled"])
 })
 
-it("rejects wire overrides and overlap, and honours cancellation before Pi starts", async () => {
-  const { stdin, worker, records, faux } = await serve()
+it("rejects database command overrides and overlap, and honours cancellation before Pi starts", async () => {
+  const { peer, worker, records, faux } = await serve()
+  const client = peer("agent", "client")
   await expect(worker.start()).rejects.toThrow(/already started/)
   const prompt = { type: "prompt", message: "hello" }
   const commands = [
@@ -207,9 +203,9 @@ it("rejects wire overrides and overlap, and honours cancellation before Pi start
     { ...prompt, id: "c" },
     { type: "cancel", id: "b" },
   ]
-  stdin.write(commands.map((c) => `${JSON.stringify(c)}\n`).join(""))
-  await vi.waitFor(() => expect(records).toHaveLength(3))
-  expect(records).toMatchObject([
+  for (const command of commands) client.send(command)
+  await vi.waitFor(() => expect(records()).toHaveLength(3))
+  expect(records()).toMatchObject([
     { id: "a", type: "error", error: { code: "INVALID_REQUEST" } },
     { id: "c", type: "error", error: { code: "BUSY" } },
     { id: "b", type: "cancelled" },

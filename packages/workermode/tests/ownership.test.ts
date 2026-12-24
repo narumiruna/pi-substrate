@@ -1,20 +1,19 @@
-import { createInterface } from "node:readline"
-import { PassThrough } from "node:stream"
 import { expect, it, onTestFinished, vi } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import { createToolWorkerClient } from "../../tool-worker/src/index.ts"
 import type { WithWorker } from "../src/index.ts"
 import { testSession } from "./session.ts"
 
 async function controlledWorker() {
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
-  const client = createToolWorkerClient({ stdin, stdout })
-  const lines = createInterface({ input: stdin })
-  const commands: { type: string; id: string; code?: string }[] = []
-  lines.on("line", (line) => commands.push(JSON.parse(line)))
+  const { databasePath, peer, commands } = testDatabase<{
+    type: string
+    id: string
+    code?: string
+  }>()
+  const worker = peer("tool", "worker")
+  const client = createToolWorkerClient({ databasePath })
   const close = vi.spyOn(client, "close")
   onTestFinished(() => {
-    lines.close()
     if (client.state !== "closed") client.close()
   })
   const states: string[] = []
@@ -30,8 +29,17 @@ async function controlledWorker() {
     }
   }
   const { workermode } = await testSession({ withWorker })
-  const send = (record: object) => stdout.write(`${JSON.stringify(record)}\n`)
-  return { workermode, commands, send, stdout, client, states, release, discard, close }
+  return {
+    workermode,
+    commands,
+    send: worker.send,
+    worker,
+    client,
+    states,
+    release,
+    discard,
+    close,
+  }
 }
 
 it("routes progress and cancellation per borrow and releases only after each terminal record", async () => {
@@ -42,9 +50,10 @@ it("routes progress and cancellation per borrow and releases only after each ter
   const first = workermode.execute("a", { code: "await tools.hold({})" }, controller.signal, update)
   const other = workermode.execute("b", { code: "return 42" }, undefined, otherUpdate)
   expect(client.state).toBe("ready")
-  const [a, b] = commands
+  const [a, b] = commands()
   const call = { id: a.id, toolCallId: "1", toolName: "hold" }
   send({ ...call, type: "tool_execution_start" })
+  await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1))
   expect(update).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({
       details: { ...call, type: "tool_execution_start" },
@@ -52,7 +61,7 @@ it("routes progress and cancellation per borrow and releases only after each ter
   )
   expect(otherUpdate).not.toHaveBeenCalled()
   controller.abort()
-  expect(commands[2]).toEqual({ type: "cancel", id: a.id })
+  expect(commands()[2]).toEqual({ type: "cancel", id: a.id })
   send({ type: "result", id: b.id, result: { content: [{ type: "text", text: "42" }] } })
   await expect(other).resolves.toMatchObject({ content: [{ type: "text", text: "42" }] })
   send({ ...call, type: "tool_execution_end", status: "cancelled", durationMs: 1 })
@@ -62,7 +71,7 @@ it("routes progress and cancellation per borrow and releases only after each ter
   expect(states).toEqual(["ready", "ready"])
   expect(release).toHaveBeenCalledTimes(2)
   expect(close).not.toHaveBeenCalled()
-  expect(commands).toHaveLength(3)
+  expect(commands()).toHaveLength(3)
 })
 
 it("keeps an in-flight result that won a cancellation race", async () => {
@@ -70,8 +79,8 @@ it("keeps an in-flight result that won a cancellation race", async () => {
   const controller = new AbortController()
   const run = workermode.execute("a", { code: "return 'saved'" }, controller.signal)
   controller.abort()
-  const { id } = commands[0]
-  expect(commands[1]).toEqual({ type: "cancel", id })
+  const { id } = commands()[0]
+  expect(commands()[1]).toEqual({ type: "cancel", id })
   const content = [{ type: "text", text: "saved" }]
   send({ type: "result", id, result: { content } })
   await expect(run).resolves.toMatchObject({ content })
@@ -84,7 +93,7 @@ it.each(["SCRIPT_ERROR", "TIMEOUT"])(
   async (code) => {
     const { workermode, commands, send, release, close } = await controlledWorker()
     const run = workermode.execute("a", { code: "await tools.check({})" })
-    send({ type: "error", id: commands[0].id, error: { code, message: "failed" } })
+    send({ type: "error", id: commands()[0].id, error: { code, message: "failed" } })
     await expect(run).rejects.toMatchObject({ code, message: "failed" })
     expect(release).toHaveBeenCalledOnce()
     expect(close).not.toHaveBeenCalled()
@@ -92,15 +101,15 @@ it.each(["SCRIPT_ERROR", "TIMEOUT"])(
 )
 
 it("lets the host discard a broken worker once across two failed borrows without replay", async () => {
-  const { workermode, commands, stdout, states, release, discard, close } = await controlledWorker()
+  const { workermode, commands, worker, states, release, discard, close } = await controlledWorker()
   const first = workermode.execute("a", { code: "return 1" })
   const second = workermode.execute("b", { code: "return 2" })
-  stdout.write("invalid JSON\n")
+  worker.send({ type: "unexpected", id: "r1" })
   const results = await Promise.allSettled([first, second])
   expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected"])
   expect(states).toEqual(["unhealthy", "closed"])
   expect(release).not.toHaveBeenCalled()
   expect(discard).toHaveBeenCalledOnce()
   expect(close).toHaveBeenCalledOnce()
-  expect(commands.map(({ code }) => code)).toEqual(["return 1", "return 2"])
+  expect(commands().map(({ code }) => code)).toEqual(["return 1", "return 2"])
 })

@@ -1,9 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { PassThrough } from "node:stream"
 import { Type } from "typebox"
 import { onTestFinished } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import {
   createToolWorker,
   createToolWorkerClient,
@@ -28,27 +28,18 @@ export function tool(name: string, execute: Tool["execute"]): Tool {
 }
 
 export async function connect(
-  options: Omit<ToolWorkerOptions, "cwd"> = {},
+  options: Omit<ToolWorkerOptions, "cwd" | "databasePath"> = {},
   cancelTimeoutMs?: number,
 ) {
   const cwd = await mkdtemp(join(tmpdir(), "worker-"))
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
-  const commands: Command[] = []
-  const records: WorkerRecord[] = []
-  // The writer emits one complete Buffer per record into a PassThrough.
-  stdout.on("data", (data) => records.push(JSON.parse(data)))
-  const input = new PassThrough()
-  stdin.on("data", (data) => commands.push(JSON.parse(data)))
-  stdin.pipe(input)
-  const worker = createToolWorker({ cwd, stdin: input, stdout, ...options })
+  const { databasePath, records, commands } = testDatabase<Command, WorkerRecord>()
+  const worker = createToolWorker({ cwd, databasePath, ...options })
   const stopped = worker.start()
-  const client = createToolWorkerClient({ stdin, stdout, cancelTimeoutMs })
+  const client = createToolWorkerClient({ databasePath, cancelTimeoutMs })
   onTestFinished(async () => {
     client.close()
-    if (stdin.destroyed && !input.writableEnded) input.end()
     await stopped
     await rm(cwd, { force: true, recursive: true })
   })
-  return { client, cwd, records, commands, stdin, stdout, stopped }
+  return { client, cwd, records, commands, stopped }
 }

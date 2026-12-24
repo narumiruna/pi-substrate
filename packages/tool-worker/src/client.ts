@@ -1,5 +1,4 @@
 import { addAbortListener } from "node:events"
-import type { Readable, Writable } from "node:stream"
 import { createClientChannel } from "../../shared/client-channel.mts"
 import type { Call, Command, ErrorCode, Output, Progress, ScriptOptions } from "./protocol.ts"
 import { parseCommand, parseWorkerRecord, validTimeout } from "./validation.ts"
@@ -55,19 +54,17 @@ function update(request: Pending, event: Progress) {
 }
 
 export function createToolWorkerClient({
-  stdin,
-  stdout,
+  databasePath,
   cancelTimeoutMs = 5_000,
 }: {
-  stdin: Writable
-  stdout: Readable
+  databasePath: string
   cancelTimeoutMs?: number
 }): ToolWorkerClient {
   if (!validTimeout(cancelTimeoutMs)) throw new RangeError("Invalid cancelTimeoutMs")
 
   let nextId = 1n
   const pending = new Map<string, Pending>()
-  const channel = createClientChannel<Command>(stdin, stdout, receive, (error) => {
+  const channel = createClientChannel<Command>(databasePath, "tool", receive, (error) => {
     for (const request of pending.values()) {
       request.cleanup()
       request.reject(error)
@@ -124,22 +121,24 @@ export function createToolWorkerClient({
           return reject(requestError("INVALID_REQUEST", "Invalid script options or deadline"))
         }
 
-        // Both watchdogs start at enqueue time, even if stdin is waiting for drain.
+        // Check for committed replies before expiring a deadline between polls.
         const responseTimer =
           timeoutMs === undefined
             ? undefined
-            : setTimeout(
-                () => channel.fail(new Error(`Worker response deadline exceeded for ${id}`)),
-                timeoutMs + cancelTimeoutMs,
-              )
+            : setTimeout(() => {
+                channel.drain()
+                if (pending.has(id))
+                  channel.fail(new Error(`Worker response deadline exceeded for ${id}`))
+              }, timeoutMs + cancelTimeoutMs)
         let cancelTimer: NodeJS.Timeout | undefined
         const listener =
           signal &&
           addAbortListener(signal, () => {
-            cancelTimer = setTimeout(
-              () => channel.fail(new Error(`Worker cancellation deadline exceeded for ${id}`)),
-              cancelTimeoutMs,
-            )
+            cancelTimer = setTimeout(() => {
+              channel.drain()
+              if (pending.has(id))
+                channel.fail(new Error(`Worker cancellation deadline exceeded for ${id}`))
+            }, cancelTimeoutMs)
             channel.send({ type: "cancel", id })
           })
         pending.set(id, {

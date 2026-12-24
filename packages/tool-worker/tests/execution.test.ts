@@ -1,8 +1,8 @@
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { PassThrough } from "node:stream"
 import { Type } from "typebox"
 import { expect, it, vi } from "vitest"
+import { testDatabase } from "../../shared/tests/database.mts"
 import { createToolWorker, type Progress } from "../src/index.ts"
 import { connect, first, text, tool } from "./harness.ts"
 
@@ -122,7 +122,7 @@ it("keeps explicit shell and MCP failure results available to scripts", async ()
 })
 
 it.each([undefined, "status", "off", "verbose"] as const)(
-  "R9: filters %s before writing stdout",
+  "R9: filters %s before inserting events",
   async (progress) => {
     const check = tool("check", async (_id, _args, _signal, update) => {
       update?.({
@@ -149,10 +149,10 @@ it.each([undefined, "status", "off", "verbose"] as const)(
             ...(progress === "verbose" ? ["tool_execution_update"] : []),
             "tool_execution_end",
           ]
-    expect(records.map((r) => r.type)).toEqual([...expected, "result"])
-    expect(records.slice(0, -1)).toEqual(updates)
-    expect(JSON.stringify(records)).not.toMatch(/secret|hidden/)
-    expect(JSON.stringify(records).includes("checking")).toBe(progress === "verbose")
+    expect(records().map((r) => r.type)).toEqual([...expected, "result"])
+    expect(records().slice(0, -1)).toEqual(updates)
+    expect(JSON.stringify(records())).not.toMatch(/secret|hidden/)
+    expect(JSON.stringify(records()).includes("checking")).toBe(progress === "verbose")
   },
 )
 
@@ -206,44 +206,61 @@ it.each(["abort", "timeout", "unawaited"])(
       })
       .finally(settled)
     await started.promise
-    expect(updates.at(-1)).toMatchObject({
-      toolName: "hold",
-      type: "tool_execution_update",
-      parentToolCallId: "1",
-    })
-    if (mode === "abort") controller.abort()
-    await aborted.promise
-    const other = await client.execute("return 42")
-    expect(first(other)).toBe("42")
-    expect(settled).not.toHaveBeenCalled()
-    expect(records.filter((r) => r.id === commands[0].id && !("toolCallId" in r))).toEqual([])
-    release.resolve()
+    try {
+      await vi.waitFor(() =>
+        expect(updates.find((e) => e.type === "tool_execution_update")).toMatchObject({
+          toolName: "hold",
+          parentToolCallId: "1",
+        }),
+      )
+      if (mode === "abort") controller.abort()
+      await aborted.promise
+      const other = await client.execute("return 42")
+      expect(first(other)).toBe("42")
+      expect(settled).not.toHaveBeenCalled()
+      expect(records().filter((r) => r.id === commands()[0].id && !("toolCallId" in r))).toEqual([])
+    } finally {
+      release.resolve()
+    }
     if (mode === "unawaited") expect(first(await pending)).toBe("finished")
     else
       await expect(pending).rejects.toMatchObject(
         mode === "abort" ? { name: "AbortError" } : { code: "TIMEOUT" },
       )
-    expect(commands.filter((c) => c.type === "cancel")).toHaveLength(mode === "abort" ? 1 : 0)
-    expect(records.filter((r) => r.id === commands[0].id && !("toolCallId" in r))).toHaveLength(1)
+    expect(commands().filter((c) => c.type === "cancel")).toHaveLength(mode === "abort" ? 1 : 0)
+    expect(records().filter((r) => r.id === commands()[0].id && !("toolCallId" in r))).toHaveLength(
+      1,
+    )
     expect(settled).toHaveBeenCalledOnce()
     expect(client.state).toBe("ready")
   },
 )
 
-it("R10: a completed write wins when cancellation arrives in transit", async () => {
-  const { client, stdout, commands, cwd } = await connect({ tools: ["write"] })
-  const controller = new AbortController()
-  stdout.prependListener("data", (chunk) => {
-    if (JSON.parse(chunk).type === "result") controller.abort()
-  })
-  const output = await client.execute(
-    'await tools.write({path:"note",content:"written"});return "ok"',
-    { signal: controller.signal },
-  )
-  expect(first(output)).toBe("ok")
-  expect(await readFile(join(cwd, "note"), "utf8")).toBe("written")
-  expect(commands.map((c) => c.type)).toEqual(["execute", "cancel"])
-  expect(client.state).toBe("ready")
+it("R10: a committed write wins when the client cancels before reading it", async () => {
+  const { dir: cwd, databasePath, peer, records } = testDatabase()
+  const client = peer("tool", "client")
+  const stopped = createToolWorker({ cwd, databasePath, tools: ["write"] }).start()
+  try {
+    const write = {
+      type: "execute",
+      id: "a",
+      progress: "off",
+      code: 'await tools.write({path:"note",content:"written"});return "ok"',
+    }
+    client.send(write)
+    await vi.waitFor(() => expect(records()).toHaveLength(1))
+    client.send({ type: "cancel", id: "a" })
+    client.send({ ...write, id: "b", code: "return 42" })
+    await vi.waitFor(() => expect(records()).toHaveLength(2))
+    expect(records()).toMatchObject([
+      { id: "a", type: "result", result: { content: [{ text: "ok" }] } },
+      { id: "b", type: "result" },
+    ])
+    expect(await readFile(join(cwd, "note"), "utf8")).toBe("written")
+  } finally {
+    client.close("closed")
+    await stopped
+  }
 })
 
 it("R12: unconfirmed cleanup fails all callers and cannot be reused", async () => {
@@ -261,26 +278,30 @@ it("R12: unconfirmed cleanup fails all callers and cannot be reused", async () =
     expect(outcomes.map((o) => o.status)).toEqual(["rejected", "rejected"])
     expect(client.state).toBe("unhealthy")
     await expect(client.execute("return 1")).rejects.toThrow(/unhealthy/)
-    expect(commands.map((c) => c.type)).toEqual(["execute", "execute", "cancel"])
+    expect(commands().map((c) => c.type)).toEqual(["execute", "execute", "cancel"])
   } finally {
     release.resolve()
   }
 })
 
 it("rejects malformed policies locally on the worker and never dispatches the script", async () => {
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
+  const { databasePath, peer, records } = testDatabase()
+  const client = peer("tool", "client")
   const run = vi.fn(async () => text("never"))
-  const worker = createToolWorker({ cwd: ".", stdin, stdout, customTools: [tool("secret", run)] })
-  const stopped = worker.start()
-  const line = Promise.withResolvers<string>()
-  stdout.once("data", (chunk) => line.resolve(String(chunk)))
-  stdin.write('{"type":"execute","id":"bad","code":"await tools.secret({})","tools":null}\n')
-  expect(JSON.parse(await line.promise)).toMatchObject({
-    type: "error",
-    error: { code: "INVALID_REQUEST" },
-  })
-  expect(run).not.toHaveBeenCalled()
-  stdin.end()
-  await stopped
+  const stopped = createToolWorker({
+    cwd: ".",
+    databasePath,
+    customTools: [tool("secret", run)],
+  }).start()
+  try {
+    const request = { type: "execute", id: "bad", code: "await tools.secret({})", tools: null }
+    client.send(request)
+    await vi.waitFor(() =>
+      expect(records()).toMatchObject([{ type: "error", error: { code: "INVALID_REQUEST" } }]),
+    )
+    expect(run).not.toHaveBeenCalled()
+  } finally {
+    client.close("closed")
+    await stopped
+  }
 })

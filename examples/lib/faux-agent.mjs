@@ -30,6 +30,7 @@ faux.setResponses([
 
 try {
   await createAgentWorker({
+    databasePath: process.argv[2],
     cwd: join(import.meta.dirname, ".."),
     tools: ["read"],
     model: faux.getModel(),

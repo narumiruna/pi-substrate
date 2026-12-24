@@ -2,5 +2,7 @@
 !package.json
 !package-lock.json
 !packages/*/package.json
+!packages/workermode/dist/**
+!packages/workermode/tests/deployment-client.mjs
 !packages/tool-worker/dist/**
 !packages/tool-worker/examples/worker.mjs
