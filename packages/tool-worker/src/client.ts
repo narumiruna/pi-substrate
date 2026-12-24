@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events"
 import type { Readable, Writable } from "node:stream"
-import type { Call, ErrorCode, Output, Progress, ScriptOptions } from "./protocol.ts"
-import { createWriter, readLines } from "./transport.ts"
+import { createClientChannel } from "../../shared/client-channel.mts"
+import type { Call, Command, ErrorCode, Output, Progress, ScriptOptions } from "./protocol.ts"
 import { parseCommand, parseWorkerRecord, validTimeout } from "./validation.ts"
 
 export interface ExecuteOptions extends ScriptOptions {
@@ -22,15 +22,6 @@ interface Pending {
   progress: ScriptOptions["progress"]
   onUpdate: ExecuteOptions["onUpdate"]
   calls: Map<string, Call | null>
-}
-
-// A pipe can still emit an error while the host is disposing of the process.
-// Do not keep the client or any requests alive to handle that event.
-function ignoreLateErrors(stream: Readable | Writable) {
-  if (stream.closed) return
-  const ignore = () => {}
-  stream.on("error", ignore)
-  stream.once("close", () => stream.off("error", ignore))
 }
 
 function requestError(code: ErrorCode, message: string) {
@@ -74,32 +65,17 @@ export function createToolWorkerClient({
 }): ToolWorkerClient {
   if (!validTimeout(cancelTimeoutMs)) throw new RangeError("Invalid cancelTimeoutMs")
 
-  let state: ToolWorkerClient["state"] = "ready"
   let nextId = 1n
   const pending = new Map<string, Pending>()
-  let writer: ReturnType<typeof createWriter>
-  let detach: (() => void) | undefined
-
-  function stop(error: Error) {
-    ignoreLateErrors(stdin)
-    ignoreLateErrors(stdout)
-    detach?.()
+  const channel = createClientChannel<Command>(stdin, stdout, receive, (error) => {
     for (const request of pending.values()) {
       request.cleanup()
       request.reject(error)
     }
     pending.clear()
-  }
-
-  function fail(error: Error) {
-    if (state !== "ready") return
-    state = "unhealthy"
-    stop(error)
-    writer?.abort()
-  }
+  })
 
   function receive(raw: unknown) {
-    if (state !== "ready") return
     const record = parseWorkerRecord(raw)
     const request = pending.get(record.id)
     if (!request) throw new Error(`Unexpected worker response for ${record.id}`)
@@ -122,17 +98,13 @@ export function createToolWorkerClient({
     }
   }
 
-  writer = createWriter(stdin, fail)
-  detach = readLines(stdout, receive, () => fail(new Error("Unexpected EOF from worker")), fail)
-  if (state !== "ready") detach()
-
   return {
     get state() {
-      return state
+      return channel.state
     },
     execute(code, { tools, excludeTools, timeoutMs, progress, signal, onUpdate, ...extra } = {}) {
       return new Promise<Output>((resolve, reject) => {
-        if (state !== "ready") return reject(new Error(`Worker client is ${state}`))
+        if (channel.state !== "ready") return reject(new Error(`Worker client is ${channel.state}`))
         if (signal?.aborted) return reject(aborted())
         const id = `r${nextId++}`
         const command = parseCommand({
@@ -157,7 +129,7 @@ export function createToolWorkerClient({
           timeoutMs === undefined
             ? undefined
             : setTimeout(
-                () => fail(new Error(`Worker response deadline exceeded for ${id}`)),
+                () => channel.fail(new Error(`Worker response deadline exceeded for ${id}`)),
                 timeoutMs + cancelTimeoutMs,
               )
         let cancelTimer: NodeJS.Timeout | undefined
@@ -165,10 +137,10 @@ export function createToolWorkerClient({
           signal &&
           addAbortListener(signal, () => {
             cancelTimer = setTimeout(
-              () => fail(new Error(`Worker cancellation deadline exceeded for ${id}`)),
+              () => channel.fail(new Error(`Worker cancellation deadline exceeded for ${id}`)),
               cancelTimeoutMs,
             )
-            writer.send({ type: "cancel", id })
+            channel.send({ type: "cancel", id })
           })
         pending.set(id, {
           resolve,
@@ -182,16 +154,9 @@ export function createToolWorkerClient({
             listener?.[Symbol.dispose]()
           },
         })
-        writer.send(command)
+        channel.send(command)
       })
     },
-    close() {
-      const wasReady = state === "ready"
-      state = "closed"
-      if (wasReady) {
-        stop(new Error("Worker client closed"))
-        writer.end({ discardQueued: true })
-      }
-    },
+    close: channel.close,
   }
 }

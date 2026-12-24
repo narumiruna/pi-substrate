@@ -2,7 +2,7 @@ import { once } from "node:events"
 import { PassThrough, Writable } from "node:stream"
 import { setImmediate } from "node:timers/promises"
 import { describe, expect, it, vi } from "vitest"
-import { createWriter, readLines } from "../src/transport.ts"
+import { createWriter, readLines } from "../../shared/transport.mts"
 import { parseCommand, parseWorkerRecord } from "../src/validation.ts"
 import { commands, records } from "./exchanges.ts"
 

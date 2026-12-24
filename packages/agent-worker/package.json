@@ -1,0 +1,27 @@
+{
+  "name": "@narumitw/pi-agent-worker",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/narumiruna/pi-substrate.git",
+    "directory": "packages/agent-worker"
+  },
+  "exports": "./dist/agent-worker/src/index.js",
+  "types": "./dist/agent-worker/src/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.11.0"
+  }
+}

@@ -1,5 +1,4 @@
 import { finished, type Readable, type Writable } from "node:stream"
-import type { Command, WorkerRecord } from "./protocol.ts"
 
 function asError(reason: unknown) {
   return reason instanceof Error ? reason : new Error(String(reason))
@@ -63,7 +62,7 @@ export function readLines(
   return detach
 }
 
-export function createWriter(stream: Writable, onError: (error: Error) => void) {
+export function createWriter<T>(stream: Writable, onError: (error: Error) => void) {
   const queue: string[] = []
   let ending = false
   let stopped = false
@@ -121,7 +120,7 @@ export function createWriter(stream: Writable, onError: (error: Error) => void) 
   }
 
   return {
-    send(record: Command | WorkerRecord) {
+    send(record: T) {
       if (ending || stopped) return
       try {
         queue.push(`${JSON.stringify(record)}\n`)
