@@ -25,6 +25,23 @@ sqlite3 -readonly conversation.sqlite "SELECT request_id, json_extract(payload, 
 
 Expect `r1|Ada and Lin` and `r2|Lin`. The `commands` table contains both prompts. Use a different file for each run. The worker does not resume a previous database or replay its commands. Protect retained files: they can contain prompts, scripts and file contents.
 
+## Multiple sessions on one worker
+
+Run this [offline client](agent-worker-multi-session.mjs) from the repository root after the build:
+
+```sh
+node examples/agent-worker-multi-session.mjs
+```
+
+It submits four prompts to one [worker](lib/named-agent.mjs) over one SQLite file. The Faux model repeats the first message of each conversation. Each follow-up waits for its own first turn. No API key is needed.
+
+```text
+a: Ada → Ada
+b: Lin → Lin
+```
+
+Pass a fresh file path as above to inspect `json_extract(payload, '$.sessionId')` in both tables. This example keeps the Pi sessions in memory. See [persistence](../packages/agent-worker/README.md#persist-named-sessions) for a separate checkpoint database. The [Host router](lib/session-router.mjs) shows how to authorize and route sessions to multiple local clients. Its [two-process test](../packages/agent-worker/tests/handoff.test.mjs) exercises handoff and process loss.
+
 ## Interactive Agent Worker
 
 After the build, run [agent-worker-chat.mjs](agent-worker-chat.mjs) with Pi credentials configured on this machine:
