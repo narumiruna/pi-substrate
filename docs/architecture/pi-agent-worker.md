@@ -21,6 +21,12 @@ flowchart TB
     Other <--> Store
 ```
 
+## Supervised HTTP deployment
+
+[Agent Host](../../packages/agent-host/README.md) runs one Client and a Worker child in one container. The two Node.js processes have separate event loops but share the resource budget. Prompt traffic stays on SQLite. A one-way diagnostics pipe reports readiness and aggregate load only. The Host rejects new work on channel failure, reaps the child and exits. Kubernetes restarts the container, not an individual conversation.
+
+In the [multi-replica example](../../packages/agent-host/deploy/cluster.yaml), a Kubernetes Service selects an entry Host. PostgreSQL coordinates short-lived routing reservations, Worker leases, checkpoints and operation status. The entry Host can forward a prompt once over authenticated HTTPS. This is distinct from the in-memory local router below. HPA changes the number of Host Pods; it never moves active turns.
+
 ## Components and boundaries
 
 - The [example router](../../examples/lib/session-router.mjs) calls a trusted `authorize(principal, sessionId)` callback. Return the owning tenant ID or deny access. Authorization can be asynchronous. The router preserves submission order within each session without delaying other sessions. Use globally unique session IDs. Route to a current owner, pin outstanding requests during startup, and otherwise prefer available slots and shorter queues. The router's counters are estimates for one Host. Worker admission and storage transactions are authoritative.
@@ -47,7 +53,7 @@ For rollback, stop dispatch, drain, and back up the closed store. Test the copy 
 
 ## Deployment
 
-Use a Pod-local directory such as `emptyDir` for **communication only**. Keep the client and worker on the same OS filesystem with reliable SQLite locks. A shared network mount is not a cross-node transport. For a multi-node deployment the platform must supply authenticated routing, persistent workspace access and an implementation of `SessionStore` with atomic version checks, leases and operation status. A single storage service may own a SQLite file on durable local storage. Do not give separate nodes direct access to that file.
+Use a Pod-local directory such as `emptyDir` for **communication only**. Keep the client and worker on the same OS filesystem with reliable SQLite locks. A shared network mount is not a cross-node transport. A multi-node deployment requires authenticated routing, persistent workspace access and a `SessionStore` with atomic version checks, leases and operation status. The [Host deployment guide](../../packages/agent-host/README.md#deployment) covers the PostgreSQL implementation and platform prerequisites. A single storage service may own a SQLite file on durable local storage. Do not give separate nodes direct access to that file.
 
 Before scale-down, stop routing work to the owner and call `client.drain()`. It refuses queued work, finishes active turns and releases named sessions. Then close the client, wait for worker exit and retire the channel. Set a Host deadline within the Pod termination grace period. If it expires, terminate the failed worker, check unresolved operations and do not assume the tools stopped without side effects. Rotate at a measured traffic or disk budget: channel rows and the worker's used request IDs accumulate until replacement. Do not truncate an active channel.
 

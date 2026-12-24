@@ -1,6 +1,13 @@
 import { failure, type Terminal, type WorkerRecord } from "./protocol.ts"
 import { type Persistence, Resident, type SessionOptions, type Turn } from "./resident.ts"
 
+export interface WorkerLoad {
+  /** Turns holding a concurrency slot, from session resolution through cleanup and commit. */
+  active: number
+  /** Admitted turns waiting to start. */
+  queued: number
+}
+
 export interface MultiSessionWorkerOptions {
   databasePath: string
   resolveSession: (
@@ -10,6 +17,8 @@ export interface MultiSessionWorkerOptions {
   maxResident: number
   maxQueued: number
   persistence?: Persistence
+  /** Called once when ready, then when counts change. Keep this callback nonblocking. */
+  onLoad?: (snapshot: WorkerLoad) => void
 }
 
 interface Slot {
@@ -31,7 +40,7 @@ export function createRegistry(
   send: (record: WorkerRecord) => void,
   fail: (error: Error) => void,
 ) {
-  const { maxConcurrent, maxResident, maxQueued, persistence } = options
+  const { maxConcurrent, maxResident, maxQueued, persistence, onLoad } = options
   limit(maxConcurrent, 1)
   limit(maxResident, maxConcurrent)
   limit(maxQueued, 0)
@@ -51,6 +60,20 @@ export function createRegistry(
   let queued = 0
   let stopping = false
   let shutdown: Promise<void> | undefined
+  let reportedActive: number | undefined
+  let reportedQueued: number | undefined
+
+  function reportLoad() {
+    if (!onLoad || (reportedActive === running && reportedQueued === queued)) return
+    reportedActive = running
+    reportedQueued = queued
+    try {
+      const result = onLoad({ active: running, queued })
+      if (result !== undefined) void Promise.resolve(result).catch(() => {})
+    } catch {
+      // Observation is best effort. Never fail a turn or wait for the observer.
+    }
+  }
 
   function track(job: Promise<void>) {
     jobs.add(job)
@@ -115,10 +138,9 @@ export function createRegistry(
   // Insertion order implements round-robin: a busy session rejoins at the
   // tail only once its current turn (including cleanup and commit) finishes.
   function pump() {
-    if (stopping) return
     let canFree: boolean | undefined
     for (const slot of ready) {
-      if (running === maxConcurrent) break
+      if (stopping || running === maxConcurrent) break
       if (!slot.resident.loaded && occupied === maxResident) {
         const victim = idle.values().next().value
         if (victim) {
@@ -145,6 +167,7 @@ export function createRegistry(
       running++
       const controller = new AbortController()
       slot.active = { id: turn.id, controller }
+      reportLoad()
       track(
         execute(slot, turn, controller).then((record) => {
           send({ ...record, sessionId: slot.id })
@@ -156,6 +179,7 @@ export function createRegistry(
         }),
       )
     }
+    reportLoad()
   }
 
   async function drain() {
@@ -167,6 +191,8 @@ export function createRegistry(
     }
     ready.clear()
     idle.clear()
+    queued = 0
+    reportLoad()
     const finished = await Promise.allSettled(jobs)
     const closed = await Promise.allSettled([...slots.values()].map((s) => s.resident.dispose()))
     slots.clear()
@@ -175,6 +201,7 @@ export function createRegistry(
   }
 
   return {
+    reportLoad,
     submit(turn: Turn) {
       let slot = slots.get(turn.sessionId)
       if (!slot) {

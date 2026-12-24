@@ -2,6 +2,8 @@
 
 Run one or more independent Pi conversations on a worker. A Node.js host sends text prompts through a shared SQLite file and receives text, tool status and a final reply. Unlike [Tool Worker](../tool-worker/README.md), the worker runs the model loop and keeps the conversation.
 
+For HTTP access and supervised child processes, use [Agent Host](../agent-host/README.md).
+
 ## Quick start
 
 Use Node.js 26. From the repository root, run the [offline example](../../examples/agent-worker.mjs):
@@ -94,6 +96,7 @@ const followUp = await client.prompt("Which name?", { sessionId: "a" })
 ```
 
 - Each session runs one prompt at a time in arrival order. Other ready sessions take turns. `maxConcurrent` limits active turns (at least 1). `maxResident` limits loaded sessions and must be at least `maxConcurrent`. `maxQueued` bounds waiting prompts across the worker (0 disables waiting). The Host must also limit outstanding submissions.
+- Optional `onLoad({ active, queued })` receives the initial counts after registry initialization, then changes to the execution and waiting counts. `active` includes loading, cancellation cleanup and commit. Keep the callback nonblocking. Observer errors do not fail turns.
 - `CAPACITY` means the worker could not admit the prompt. Without persistence, the worker never evicts a conversation to make space. With persistence, active sessions, queued sessions and unsaved changes cannot be evicted.
 - Call `await client.drain()` before planned shutdown, then `client.close()`. Drain rejects queued and new prompts with `DRAINING`, waits for active turns and releases named sessions. Give the Host a shutdown deadline. Forced close does not confirm outstanding work.
 - A session is not a sandbox. Only colocate mutually trusted workloads. Never rely on a session ID, a tool list or a working directory to isolate untrusted code.

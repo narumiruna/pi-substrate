@@ -1,6 +1,6 @@
 # Pi Substrate
 
-Run one or more Pi conversations on an [Agent Worker](packages/agent-worker/README.md), or keep Pi on the host and send JavaScript to a [Tool Worker](packages/tool-worker/README.md) through `workermode`.
+Serve named Pi conversations over HTTP with [Agent Host](packages/agent-host/README.md), call an [Agent Worker](packages/agent-worker/README.md) directly, or keep Pi on the host and send JavaScript to a [Tool Worker](packages/tool-worker/README.md) through `workermode`.
 
 ## Quick start
 
@@ -19,6 +19,8 @@ To run just the file read without a model, use `node examples/tool-worker-read.m
 Both workers exchange requests, progress, results and cancellations through SQLite. Each client/worker pair needs a fresh database on a shared local filesystem. The examples use a temporary file unless you [pass a path to keep the records](examples/README.md#inspect-the-sqlite-database).
 
 ## Usage
+
+For HTTP streaming, start the [offline Agent Host](packages/agent-host/README.md#quick-start). It supervises one local Worker child. The single-replica example stores conversations in SQLite. The [multi-replica example](packages/agent-host/README.md#deployment) uses PostgreSQL for session handoff and exports per-Pod metrics for Kubernetes HPA.
 
 To run Pi on the worker, use [Agent Worker](packages/agent-worker/README.md). The host sends prompts and receives streamed text, tool status and the final answer. The worker owns the model connection and conversation history.
 

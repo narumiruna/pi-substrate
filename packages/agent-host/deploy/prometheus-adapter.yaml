@@ -1,0 +1,19 @@
+# Merge this rule into your Prometheus Adapter config. Scrape /metrics
+# with the namespace and pod labels shown in tests/cluster/fixtures.yaml.
+# Queued turns include work behind the same session and do not drive HPA.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pi-agent-host-adapter
+data:
+  config.yaml: |
+    rules:
+      - seriesQuery: 'pi_agent_host_active_turns{namespace!="",pod!=""}'
+        resources:
+          overrides:
+            namespace: { resource: namespace }
+            pod: { resource: pod }
+        name:
+          matches: ^pi_agent_host_active_turns$
+          as: pi_agent_host_active_turns
+        metricsQuery: 'max(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
